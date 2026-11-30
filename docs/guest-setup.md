@@ -45,19 +45,21 @@ CFLAGS_EXTRA=-DSHIM_DIAG_FORMATS=1 OUT=out-diag ./build.sh   # the build Halo ne
 
 `SHIM_DIAG_FORMATS=1` adds the volume-texture capability to DXT1–5/ATI1/ATI2
 (and advertises a set of extra classic formats). Copy
-`out-diag/w7xum9.dll` and `install.ps1` into the guest, then as
+`out-diag/w7xum9.dll`, `out-diag/w7xum9x64.dll` and `install.ps1` into the guest, then as
 administrator:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1   # -Uninstall restores the original
 ```
 
-It copies the DLL to `SysWOW64`, points the adapter's
-`UserModeDriverNameWow` at it and stores the real driver's name under
-`HKLM\SOFTWARE\win7ext\umdshim\Target9`. **Reboot** afterwards: the UMD name
-is read when the adapter starts. The shim logs to
-`C:\ProgramData\win7ext\umdshim.log`. It is 32-bit only for now (games via
-WOW64); the 64-bit UMD used by DWM is untouched.
+It copies `w7xum9.dll` to `SysWOW64` and `w7xum9x64.dll` to `System32`,
+points the adapter's `UserModeDriverNameWow` / `UserModeDriverName` at
+them and stores the real drivers under `HKLM\SOFTWARE\win7ext\umdshim`
+(`Target9`, `Target9x64`). `-Bits 32` leaves 64-bit programs (and DWM,
+which also loads the 64-bit D3D9 driver) alone. **Reboot** afterwards: the
+UMD names are read when the adapter starts. The shim logs to
+`C:\ProgramData\win7ext\umdshim.log`. Windows 10/11: see
+[windows11.md](windows11.md).
 
 ## 4. Halo Online (the test game)
 

@@ -95,6 +95,11 @@ typedef struct D3DDDIARG_CREATEDEVICE {
 
 /* Slot of pfnCreateResource in D3DDDI_DEVICEFUNCS (0 = pfnSetRenderState). */
 #define DEVICEFUNCS_SLOT_CREATERESOURCE 37
+/* pfnCreateResource2 (Windows 8+ tables only), from the WDK's d3dumddi.h.
+ * D3DDDIARG_CREATERESOURCE2 = D3DDDIARG_CREATERESOURCE + Flags2 at the end
+ * (d3dukmdt.h), so the leading-members view below fits both. */
+#define DEVICEFUNCS_SLOT_CREATERESOURCE2 128
+#define D3D_UMD_INTERFACE_VERSION_WIN8 0x3004
 
 typedef struct {
 	UINT Width;

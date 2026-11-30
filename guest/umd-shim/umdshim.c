@@ -1,7 +1,8 @@
 /*
  * w7xum9.dll: D3D9 user-mode display driver shim.
  *
- * Registered in place of the real D3D9 UMD (UserModeDriverNameWow), it loads
+ * Registered in place of the real D3D9 UMD (UserModeDriverNameWow for the
+ * 32-bit build w7xum9.dll, UserModeDriverName for the 64-bit w7xum9x64.dll), it loads
  * the real driver and forwards everything, adding support for the vendor
  * "NULL" render-target format (FOURCC 'NULL') that many D3D9 games use for
  * depth-only passes. VMware's SVGA driver does not expose it, so e.g. Halo
@@ -9,10 +10,15 @@
  *
  *  - GetCaps(GETFORMATCOUNT/GETFORMATDATA): append a NULL entry, copied from a
  *    small render-target format the driver supports (R5G6B5, else X8R8G8B8).
- *  - CreateResource(Format = NULL): create the resource with that format.
+ *  - CreateResource / CreateResource2 (Format = NULL): create the resource
+ *    with that format. The Windows 8+ D3D9 runtime uses CreateResource2
+ *    when the driver has it.
  *
  * The real driver is named by HKLM\SOFTWARE\win7ext\umdshim "Target9"
- * (64-bit registry view), written by install.ps1; default vm3dum.dll.
+ * (32-bit) or "Target9x64" (64-bit), 64-bit registry view, written by
+ * install.ps1: a plain file name in the system directory (Windows 7), or a
+ * full path under System32\DriverStore\FileRepository\vm3d.inf_amd64_*
+ * (Windows 10 1709+). Default vm3dum.dll / vm3dum64.dll.
  * Log: C:\ProgramData\win7ext\umdshim.log
  */
 #include "ddi.h"
@@ -41,16 +47,17 @@ typedef struct {
 } MEMSTAT;
 DECL int GlobalMemoryStatusEx(MEMSTAT *);
 
-#define HKEY_LOCAL_MACHINE ((HKEY)(unsigned long)0x80000002)
+/* Predefined keys are sign-extended on Win64: (HKEY)(ULONG_PTR)(LONG)0x80000002. */
+#define HKEY_LOCAL_MACHINE ((HKEY)(__INTPTR_TYPE__)(int)0x80000002)
 #define KEY_QUERY_VALUE 0x0001
 #define KEY_WOW64_64KEY 0x0100
 #define FILE_APPEND_DATA 0x0004
 #define FILE_SHARE_READ_WRITE 0x0003
 #define OPEN_ALWAYS 4
-#define INVALID_HANDLE ((HANDLE)(long)-1)
+#define INVALID_HANDLE ((HANDLE)(__INTPTR_TYPE__)-1)
 
 /* Freestanding build: the compiler may still emit calls to these. */
-void *memcpy(void *d, const void *s, unsigned n)
+void *memcpy(void *d, const void *s, __SIZE_TYPE__ n)
 {
 	unsigned char *dd = d;
 	const unsigned char *ss = s;
@@ -59,7 +66,7 @@ void *memcpy(void *d, const void *s, unsigned n)
 	return d;
 }
 
-void *memset(void *d, int c, unsigned n)
+void *memset(void *d, int c, __SIZE_TYPE__ n)
 {
 	unsigned char *dd = d;
 	while (n--)
@@ -156,6 +163,7 @@ static void shimlog(const char *fmt, ...)
 static PFND3DDDI_GETCAPS g_real_getcaps;
 static PFND3DDDI_CREATEDEVICE g_real_createdevice;
 static PFND3DDDI_CREATERESOURCE g_real_createresource;
+static PFND3DDDI_CREATERESOURCE g_real_createresource2; /* same leading members + Flags2 */
 static UINT g_real_format_count; /* last count the real driver reported */
 static UINT g_null_backing;      /* format NULL resources are created with */
 static int g_resource_logs = 200;
@@ -300,7 +308,8 @@ static HRESULT APIENTRY shim_getcaps(HANDLE adapter, const D3DDDIARG_GETCAPS *a)
 	return g_real_getcaps(adapter, a);
 }
 
-static HRESULT APIENTRY shim_createresource(HANDLE device, D3DDDIARG_CREATERESOURCE *r)
+static HRESULT shim_createresource_common(PFND3DDDI_CREATERESOURCE real, int v2, HANDLE device,
+					  D3DDDIARG_CREATERESOURCE *r)
 {
 	HRESULT hr;
 	const D3DDDI_SURFACEINFO *s = r ? r->pSurfList : 0;
@@ -320,8 +329,8 @@ static HRESULT APIENTRY shim_createresource(HANDLE device, D3DDDIARG_CREATERESOU
 			seen[nseen][0] = r->Format;
 			seen[nseen][1] = r->Pool;
 			nseen++;
-			shimlog("CreateResource #%u new fmt=%x pool=%u surfs=%u mips=%u w=%u h=%u d=%u", total, r->Format,
-				r->Pool, r->SurfCount, r->MipLevels, plausible ? s->Width : 0, plausible ? s->Height : 0,
+			shimlog("CreateResource%s #%u new fmt=%x pool=%u surfs=%u mips=%u w=%u h=%u d=%u", v2 ? "2" : "",
+				total, r->Format, r->Pool, r->SurfCount, r->MipLevels, plausible ? s->Width : 0, plausible ? s->Height : 0,
 				plausible ? s->Depth : 0);
 		} else if (plausible && s->Depth > 1 && g_resource_logs > 0) {
 			g_resource_logs--;
@@ -339,16 +348,27 @@ static HRESULT APIENTRY shim_createresource(HANDLE device, D3DDDIARG_CREATERESOU
 
 	if (r && r->Format == D3DDDIFMT_NULL && g_null_backing && plausible) {
 		r->Format = g_null_backing;
-		hr = g_real_createresource(device, r);
+		hr = real(device, r);
 		r->Format = D3DDDIFMT_NULL;
-		shimlog("CreateResource NULL %ux%u -> backing %u hr=%x", s->Width, s->Height, g_null_backing, (UINT)hr);
+		shimlog("CreateResource%s NULL %ux%u -> backing %u hr=%x", v2 ? "2" : "", s->Width, s->Height, g_null_backing,
+			(UINT)hr);
 		return hr;
 	}
-	hr = g_real_createresource(device, r);
+	hr = real(device, r);
 	if (!SUCCEEDED(hr) && r)
 		shimlog("CreateResource FAILED hr=%x fmt=%x pool=%u surfs=%u mips=%u w=%u h=%u", (UINT)hr, r->Format,
 			r->Pool, r->SurfCount, r->MipLevels, plausible ? s->Width : 0, plausible ? s->Height : 0);
 	return hr;
+}
+
+static HRESULT APIENTRY shim_createresource(HANDLE device, D3DDDIARG_CREATERESOURCE *r)
+{
+	return shim_createresource_common(g_real_createresource, 0, device, r);
+}
+
+static HRESULT APIENTRY shim_createresource2(HANDLE device, D3DDDIARG_CREATERESOURCE *r)
+{
+	return shim_createresource_common(g_real_createresource2, 1, device, r);
 }
 
 static HRESULT APIENTRY shim_createdevice(HANDLE adapter, D3DDDIARG_CREATEDEVICE *a)
@@ -361,63 +381,135 @@ static HRESULT APIENTRY shim_createdevice(HANDLE adapter, D3DDDIARG_CREATEDEVICE
 		return hr;
 	}
 	funcs = a->pDeviceFuncs;
+	/* Slot 128 exists only in a Windows 8+ table (runtime Version >= 0x3004);
+	 * hook it only if the driver filled it. */
+	if (a->Version >= D3D_UMD_INTERFACE_VERSION_WIN8 && funcs[DEVICEFUNCS_SLOT_CREATERESOURCE2]) {
+		if (!g_real_createresource2)
+			g_real_createresource2 = (PFND3DDDI_CREATERESOURCE)funcs[DEVICEFUNCS_SLOT_CREATERESOURCE2];
+		if (funcs[DEVICEFUNCS_SLOT_CREATERESOURCE2] == (void *)g_real_createresource2)
+			funcs[DEVICEFUNCS_SLOT_CREATERESOURCE2] = (void *)shim_createresource2;
+		else
+			shimlog("CreateDevice: CreateResource2 differs from first device, not hooking it");
+	}
 	if (!g_real_createresource)
 		g_real_createresource = (PFND3DDDI_CREATERESOURCE)funcs[DEVICEFUNCS_SLOT_CREATERESOURCE];
 	if (funcs[DEVICEFUNCS_SLOT_CREATERESOURCE] != (void *)g_real_createresource) {
 		/* A different CreateResource per device would need per-device state. */
 		shimlog("CreateDevice: CreateResource differs from first device (%x vs %x), not hooking",
-		     (UINT)funcs[DEVICEFUNCS_SLOT_CREATERESOURCE], (UINT)g_real_createresource);
+		     (UINT)(__UINTPTR_TYPE__)funcs[DEVICEFUNCS_SLOT_CREATERESOURCE],
+		     (UINT)(__UINTPTR_TYPE__)g_real_createresource);
 		return hr;
 	}
 	funcs[DEVICEFUNCS_SLOT_CREATERESOURCE] = (void *)shim_createresource;
-	shimlog("CreateDevice ok interface=%x version=%x, CreateResource hooked", a->Interface, a->Version);
+	shimlog("CreateDevice ok interface=%x version=%x, CreateResource hooked%s", a->Interface, a->Version,
+		funcs[DEVICEFUNCS_SLOT_CREATERESOURCE2] == (void *)shim_createresource2 ? ", CreateResource2 hooked" : "");
 	return hr;
 }
 
 /* --- Entry ------------------------------------------------------------------ */
+static WCHAR lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
+
+/*
+ * Is name (from the registry) a path we may load? Only
+ *   <system dir>\DriverStore\FileRepository\vm3d.inf_amd64_<hash>\vm3d*.dll
+ * with no further separators, no "..", no stream or device syntax.
+ * GetSystemDirectoryW returns System32 in WOW64 processes too, and WOW64
+ * does not redirect DriverStore, so the same path works for both builds.
+ */
+static int driverstore_path_ok(const WCHAR *name, const WCHAR *sysdir, UINT sysn)
+{
+	static const WCHAR store[] = L"\\driverstore\\filerepository\\vm3d.inf_amd64_";
+	const WCHAR *p = name, *leaf = 0;
+	UINT i, n;
+
+	for (i = 0; i < sysn; i++, p++)
+		if (lower(*p) != lower(sysdir[i]))
+			return 0;
+	for (i = 0; store[i]; i++, p++)
+		if (lower(*p) != store[i])
+			return 0;
+	leaf = p;
+	for (; *p && *p != '\\'; p++) /* the package hash */
+		if (*p == '/' || *p == ':' || *p == '.')
+			return 0;
+	if (*p != '\\' || p == leaf)
+		return 0;
+	leaf = ++p;
+	for (n = 0; p[n]; n++)
+		if (p[n] == '\\' || p[n] == '/' || p[n] == ':')
+			return 0;
+	if (n < 8 || lower(leaf[0]) != 'v' || lower(leaf[1]) != 'm' || lower(leaf[2]) != '3' || lower(leaf[3]) != 'd')
+		return 0;
+	if (lower(leaf[n - 4]) != '.' || lower(leaf[n - 3]) != 'd' || lower(leaf[n - 2]) != 'l' || lower(leaf[n - 1]) != 'l')
+		return 0;
+	for (i = 0; i + 1 < n; i++)
+		if (leaf[i] == '.' && leaf[i + 1] == '.')
+			return 0;
+	return 1;
+}
+
+#ifdef _WIN64
+#define TARGET_VALUE L"Target9x64"
+#define TARGET_DEFAULT L"vm3dum64.dll"
+#else
+#define TARGET_VALUE L"Target9"
+#define TARGET_DEFAULT L"vm3dum.dll"
+#endif
+
 static void target_path(WCHAR *out, UINT cap)
 {
-	WCHAR name[64] = L"vm3dum.dll";
-	UINT n = GetSystemDirectoryW(out, cap - 70);
+	WCHAR name[300];
+	UINT n = GetSystemDirectoryW(out, cap - 70), i;
 	HKEY k;
+	int full = 0;
 
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\win7ext\\umdshim", 0,
-			  KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) == 0) {
-		UINT type = 0, size = sizeof(name) - sizeof(WCHAR);
-		WCHAR tmp[64];
-		if (RegQueryValueExW(k, L"Target9", 0, &type, tmp, &size) == 0 && type == 1 /* REG_SZ */ &&
-		    size >= 4 && size < sizeof(tmp)) {
-			UINT i;
-			tmp[size / sizeof(WCHAR)] = 0;
-			/* Plain file name only: never load from an arbitrary path. */
-			for (i = 0; tmp[i]; i++)
-				if (tmp[i] == '\\' || tmp[i] == '/' || tmp[i] == ':')
-					break;
-			if (!tmp[i])
-				memcpy(name, tmp, (i + 1) * sizeof(WCHAR));
-		}
-		RegCloseKey(k);
-	}
+	memcpy(name, TARGET_DEFAULT, sizeof(TARGET_DEFAULT));
 	if (n == 0 || n >= cap - 70) {
 		out[0] = 0;
 		return;
 	}
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\win7ext\\umdshim", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) ==
+	    0) {
+		UINT type = 0, size = sizeof(name) - sizeof(WCHAR);
+		WCHAR tmp[300];
+		if (RegQueryValueExW(k, TARGET_VALUE, 0, &type, tmp, &size) == 0 && type == 1 /* REG_SZ */ && size >= 4 &&
+		    size < sizeof(tmp)) {
+			tmp[size / sizeof(WCHAR)] = 0;
+			for (i = 0; tmp[i]; i++)
+				if (tmp[i] == '\\' || tmp[i] == '/' || tmp[i] == ':')
+					break;
+			if (!tmp[i]) /* plain file name: system directory (Windows 7) */
+				memcpy(name, tmp, (i + 1) * sizeof(WCHAR));
+			else if (driverstore_path_ok(tmp, out, n)) {
+				memcpy(name, tmp, sizeof(tmp));
+				full = 1;
+			} else
+				shimlog("Target %S rejected: not under the vm3d DriverStore folder", tmp);
+		}
+		RegCloseKey(k);
+	}
+	if (full) {
+		for (i = 0; name[i] && i < cap - 1; i++)
+			out[i] = name[i];
+		out[i] = 0;
+		return;
+	}
 	out[n++] = '\\';
-	for (UINT i = 0; name[i] && n < cap - 1; i++)
+	for (i = 0; name[i] && n < cap - 1; i++)
 		out[n++] = name[i];
 	out[n] = 0;
 }
 
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *a)
 {
-	WCHAR path[300], exe[260];
+	WCHAR path[600], exe[260];
 	HMODULE real;
 	PFND3DDDI_OPENADAPTER real_open;
 	HRESULT hr;
 
 	exe[0] = 0;
 	GetModuleFileNameW(0, exe, 260);
-	target_path(path, 300);
+	target_path(path, 600);
 	real = path[0] ? LoadLibraryW(path) : 0;
 	real_open = real ? (PFND3DDDI_OPENADAPTER)(void *)GetProcAddress(real, "OpenAdapter") : 0;
 	if (!real_open) {

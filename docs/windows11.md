@@ -19,7 +19,7 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0012, `vgpu=11`.
 | VMware SVGA 9.17.11 driver via `pnputil /add-driver vm3d.inf /install` | **Installs live**, no reboot needed: "VMware SVGA 3D", 9.17.11.4, status OK. |
 | Desktop (DWM) on the driver | **Works.** |
 | D3D9, 32-bit and 64-bit (`guest/d3dtest/d3d9test`) | **Works.** HAL device, VS/PS 3.0, a clear + triangle read back with the right pixels, ~370–400 fps of a trivial frame. |
-| D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. So the shim is still needed for Halo Online-type games. |
+| D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. The ported shim adds them (below). |
 | D3D11 (`guest/d3dtest/d3d11test`) | **Only feature level 9_3.** dxdiag: *DDI 9Ex, WDDM 1.1, feature levels 9_3/9_2/9_1*. DXGI names the adapter "Software Adapter". No D3D10/11 DDI, so no DX10/11 games yet (see below). |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
@@ -56,34 +56,56 @@ Next steps for D3D11, in order of cost:
 3. Ask upstream (qemus/qemu-vmvga) whether kroese ever saw FL 10/11 with
    9.17 on Windows 10/11 (posting needs the owner's OK).
 
-## The shim on Windows 10/11
+## The shim on Windows 10/11 (works, 2026-11-30)
 
-What `guest/umd-shim` needs before it works there (not done yet):
+`guest/umd-shim` now builds `w7xum9.dll` (32-bit) and `w7xum9x64.dll`
+(64-bit) and installs both on Windows 7 and 10/11. Tested on Windows 11
+build 26300 with 9.17.11 and the diagnostic build (`SHIM_DIAG_FORMATS=1`),
+with `guest/d3dtest/d3d9test` in both bitnesses:
 
-1. **Target path.** On Windows 10 1709+ the adapter's
-   `UserModeDriverName`/`UserModeDriverNameWow` hold full DriverStore paths
-   (three identical entries: `...\FileRepository\vm3d.inf_amd64_<hash>\vm3dum_loader.dll`
-   / `vm3dum64_loader.dll`). `install.ps1` skips them (`$names[0] -like
-   'vm3d*'` fails on a path) and `umdshim.c` `target_path()` only accepts a
-   plain file name in a 64-character buffer. Accept a path only if it is
-   under `%SystemRoot%\System32\DriverStore\FileRepository\vm3d.inf_amd64_`
-   (WOW64 doesn't redirect DriverStore), with a ≥ 260-character buffer.
-   Target the loader, as the registry does.
-2. **CreateResource2.** The Windows 8+ D3D9 runtime calls
-   `pfnCreateResource2` (slot 128 of `D3DDDI_DEVICEFUNCS`; `pfnCreateResource`
-   is slot 37, as `ddi.h` already has) when the UMD provides it. Hook both;
-   `D3DDDIARG_CREATERESOURCE2` starts with the same members as
-   `D3DDDIARG_CREATERESOURCE` (plus `Flags2` at the end, per Microsoft's
-   docs: check against the WDK header before relying on it).
-3. **64-bit.** Windows 11 games are mostly 64-bit, and 9.17's 64-bit UMD
-   lacks the same formats. Build the shim for x86-64 too and install it
-   into `UserModeDriverName` as well. Two 64-bit bugs to fix first:
-   `HKEY_LOCAL_MACHINE` is defined as `(HKEY)(unsigned long)0x80000002`,
-   which zero-extends on Win64 (it must be sign-extended,
-   `(HKEY)(intptr_t)(int)0x80000002`), and the `(UINT)` pointer casts in the
-   log lines truncate.
-4. Formats: same additions as on Windows 7 (NULL, block-compressed volume
-   textures); `GetCaps` handling should carry over unchanged.
+| | without shim | with shim |
+|---|---|---|
+| FOURCC `NULL` render target: create, bind with a D24S8 depth buffer, clear, draw | `CreateTexture` fails (`D3DERR_INVALIDCALL`) | all calls OK |
+| DXT1 volume texture: create (managed), fill solid red, sample at the screen centre | `CreateVolumeTexture` fails | centre pixel reads back `ff0000`: the data reaches the host through vmvga |
+| DXT5 volume texture (CheckDeviceFormat) | no | yes |
+
+DWM, LogonUI, Explorer and the shell load the 64-bit shim (Direct3D
+feature level 9_x uses the D3D9 driver interface) and run normally.
+
+What changed:
+1. **Target path.** On Windows 10 1709+ the adapter's `UserModeDriverName`
+   and `UserModeDriverNameWow` hold full DriverStore paths (three identical
+   entries, `...\FileRepository\vm3d.inf_amd64_<hash>\vm3dum64_loader.dll`
+   / `vm3dum_loader.dll`). `install.ps1` and the shim accept a target only
+   if it is a plain `vm3d*` name (Windows 7, system directory) or a
+   `vm3d*.dll` directly inside
+   `%SystemRoot%\System32\DriverStore\FileRepository\vm3d.inf_amd64_<hash>\`
+   (no `..`, no further separators, no streams). WOW64 doesn't redirect
+   DriverStore, so the same path works for 32-bit. Targets:
+   `HKLM\SOFTWARE\win7ext\umdshim` `Target9` (32-bit) and `Target9x64`.
+   On Windows 11 the `Control\Video\{guid}\NNNN` keys mirror the Class
+   key, so only the Class key is written.
+2. **CreateResource2.** Windows 11's D3D9 runtime (version 0x11000 for
+   programs, 0x5002 for LogonUI) creates every resource through
+   `pfnCreateResource2` (slot 128 of `D3DDDI_DEVICEFUNCS`); the old
+   `CreateResource` hook alone never fires. The shim hooks slot 128 when
+   the runtime version is ≥ 0x3004 (Windows 8) and the driver filled it.
+   `D3DDDIARG_CREATERESOURCE2` is `D3DDDIARG_CREATERESOURCE` plus `Flags2`
+   at the end (checked against the WDK 10.0.26100 `d3dukmdt.h`), so the
+   same handler serves both.
+3. **64-bit.** `HKEY_LOCAL_MACHINE` is now sign-extended
+   (`(HKEY)(intptr_t)(int)0x80000002`; zero-extended it is an invalid
+   handle on Win64), `INVALID_HANDLE_VALUE` likewise, `memcpy`/`memset`
+   take `size_t`, and pointer logging no longer truncates through casts.
+   The other structures already used pointer-sized members as the WDK
+   does (checked: `D3DDDIARG_OPENADAPTER`, `D3DDDI_ADAPTERFUNCS`,
+   `D3DDDIARG_GETCAPS`, `D3DDDIARG_CREATEDEVICE`).
+4. Install: `powershell -ExecutionPolicy Bypass -File install.ps1
+   [-Bits 32|64|both]` (default both), then **reboot**; `-Uninstall`
+   restores the original lists.
+
+Not re-tested on Windows 7 after the port (no Windows 7 VM since the
+wipe); the plain-name path there is unchanged in logic.
 
 ## How to set it up
 
