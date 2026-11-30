@@ -10,7 +10,7 @@ open.
 ## Results (2026-11-30)
 
 Windows 11 Pro build 26300 (`Win11_x64_en-us_26300.iso`), RX 7900
-host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0012, `vgpu=11`.
+host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0013, `vgpu=11`.
 
 | Test | Result |
 |---|---|
@@ -23,38 +23,45 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0012, `vgpu=11`.
 | D3D11 (`guest/d3dtest/d3d11test`) | **Only feature level 9_3.** dxdiag: *DDI 9Ex, WDDM 1.1, feature levels 9_3/9_2/9_1*. DXGI names the adapter "Software Adapter". No D3D10/11 DDI, so no DX10/11 games yet (see below). |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
-### Why D3D11 stops at 9_3
+### Why D3D11 stops at 9_3 (investigated 2026-11-30, still open)
 
-vmvga advertises the DX path (`SVGA_CAP_DX`, `CAP2_DX2/DX3`, devcaps
-`DXCONTEXT`, `SM41`, `SM5`) and the host side is up (DXVK D3D11 backend
-active). The miniport sees it and logs (over vmport's GuestRPC log channel):
-`WDDM SVGA FL11_0 (SM5) support is on`, `WDDM DX10 context is on`,
-`WDDM DX cap is on`. It still reports itself as WDDM 1.1 with only the D3D9
-DDI. Only legacy SVGA3D commands (SURFACE_COPY, CLEAR) plus DX_PRESENTBLT
-were seen.
+**What the miniport needs.** Disassembling `vm3dmp.sys` 9.17.11 (the code
+that logs `WDDM v2.0 enabled.` / `v1.3` / `v1.2`): it picks WDDM 2.0 or
+1.3, the modes with the D3D10/11 driver interface, only if all of these
+hold. Otherwise it stays WDDM 1.1 with only the D3D9 DDI.
+- Windows ≥ 10.0 (an OS-version table checked with `RtlVerifyVersionInfo`)
+- config `svga.wddm.enableWDDMv2_0` (default on) or `enableWDDMv1_3`,
+  and `svga.wddm.directFlip` (default on) for 2.0
+- `SVGA_CAP_COMMAND_BUFFERS` + `CMD_BUFFERS_2` + `GBOBJECTS` +
+  `SVGA_CAP_DX`, devcap `DXCONTEXT`, and the `enableDX10`/`enableDXCap`
+  config (default on). vmvga has all of these.
+- CAP2 `OTABLE_PTDEPTH_2`, `CB_MAX_SIZE_4MB`, `DX3` (vmvga has them with
+  `vgpu=11`), devcap 260 `MAX_FORCED_SAMPLE_COUNT` ≥ 1 (vmvga: 8)
+- **CAP2 `SVGA_CAP2_VIDEO_BLT` (0x10000): vmvga doesn't advertise it.**
+  That is the gate.
 
-The driver asks the host for its feature switches as guestinfo keys
-(`guestinfo.svga.wddm.enableWDDMv2_0`, `enableDX10`, `enableDX11DDI`,
-`enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI`, ...).
-vmport answered "No value found" to all of them. **Patch 0012** lets the
-host set them (`VMVGA_GUESTINFO="svga.wddm.enableWDDMv2_0=1;..."`). Tried
-with `TRUE` and `1`: the driver reads the values (and stops asking for the
-v1.3/v1.2 fallbacks) but never logs `WDDM v2.0 enabled.` and still comes up
-as WDDM 1.1 / FL 9_3. The driver doesn't call any backdoor command vmport
-lacks (no "vmport-unimplemented" lines), so it isn't a hardware-version
-query either.
+**Experiments** (patch 0013 adds `VMVGA_CAP2_EXTRA=0x10000`, opt-in;
+patch 0012 `VMVGA_GUESTINFO` sets the config keys):
 
-Next steps for D3D11, in order of cost:
-1. Find what else the miniport checks before taking the WDDM 2.0 path:
-   disassemble the `enableWDDMv2_0` use in `vm3dmp.sys` (strings next to it:
-   `WDDM v2.0 enabled.`, `WDDM v2.0 addressing mode is physical.`).
-   Likely candidates: a CAP2 bit vmvga doesn't set, `SVGA_REG_` values
-   (memory sizes, `SVGA_REG_MOB_MAX_SIZE`), or SVGA_CAP_HP_CMD_QUEUE
-   (the log says `HP Queue is off`).
-2. Try another driver on Windows 11, e.g. 8.17.03 (Tools 11.3.5, kroese's
-   pick for Windows 7/8), to see whether 9.17 is the one holding back.
-3. Ask upstream (qemus/qemu-vmvga) whether kroese ever saw FL 10/11 with
-   9.17 on Windows 10/11 (posting needs the owner's OK).
+| Setting | Result |
+|---|---|
+| default (9.17.11) | WDDM 1.1, DDI 9Ex, FL 9_3/9_2/9_1. D3D9 OK. |
+| `VMVGA_CAP2_EXTRA=0x10000` | miniport logs `WDDM v2.0 enabled.`, then the adapter fails with **Code 43** (CM_PROB_FAILED_POST_START) and Windows falls back to Basic Display + WARP. vmvga logs no command errors; the same with and without the shim; verbose miniport logging shows nothing before `unloaded`. |
+| + `svga.wddm.enableWDDMv2_0=FALSE;svga.wddm.enableWDDMv1_3=TRUE` | **WDDM 1.3, adapter OK, dxdiag DDI 11.2**, but feature levels still 9_3/9_2/9_1. The D3D11 runtime still goes through the D3D9 UMD (10level9: it asks `DXUM_09` for caps 45/46, `GET_ARCHITECTURE_INFO` / `GET_SHADER_MIN_PRECISION_SUPPORT`); the D3D10/11 UMD (`vm3dum64_10.dll`) never logs, i.e. is never used. |
+| + `enableDX11DDI`, `enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI` = TRUE | no change |
+| driver 8.17.03 (Tools 11.3.5; INF `NTamd64.6.1`, installs on Windows 11) | WDDM 1.1, DDI 9Ex, FL 9_3, D3D9 OK; lacks NULL/DXT-volume like 9.17. Its miniport knows only up to WDDM 1.2. |
+
+Advertising VIDEO_BLT is not safe as a default: vmvga implements none of
+the video-processor commands it announces. Next steps:
+1. Find why the D3D11 runtime doesn't open `vm3dum64_10.dll` in WDDM 1.3
+   mode: what `vm3dum64_loader.dll`'s `OpenAdapter10_2` checks (it may ask
+   the miniport through an escape), and whether the second/third
+   `UserModeDriverName` entries are used at all. Disassemble the loader.
+2. Find what fails after start in WDDM 2.0 (Code 43). That needs a kernel
+   debugger on the guest (serial KD through QEMU, host WinDbg) or more
+   disassembly around the miniport's start path.
+3. Ask upstream whether VGPU10 on Windows 10/11 was ever seen working
+   (posting needs the owner's OK).
 
 ## The shim on Windows 10/11 (works, 2026-11-30)
 

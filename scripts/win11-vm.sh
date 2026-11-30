@@ -16,7 +16,8 @@
 #   SETUP_ISO   CD in the second drive (default VM_DIR/setup.iso); the guest's test
 #               runner executes \svga\job\job.ps1 from any CD once per \svga\job\id.txt
 #   VM_RAM_GIB  guest RAM (default 8); VM_DISK_GIB (default 80)
-#   VMVGA_DEBUG on|off; VMVGA_GUESTINFO "key=value;..." (patch 0012)
+#   VMVGA_DEBUG on|off; VMVGA_GUESTINFO "key=value;..." (patch 0012);
+#   VMVGA_CAP2_EXTRA (patch 0013, experimental). DXVK logs go to VM_DIR.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -84,7 +85,7 @@ run() { # [vgpu] [extra qemu args...]
 	mkdir -p "$V/tpm"
 	/usr/sbin/swtpm socket --tpm2 --tpmstate dir="$V/tpm" --ctrl type=unixio,path="$V/tpm.sock" \
 		--terminate --daemon --pid file="$V/swtpm.pid" --log file="$V/swtpm.log"
-	exec env LD_LIBRARY_PATH="$P/lib" VMVGA_DUMP_DIR="$V/framedump" "$P/bin/qemu-system-x86_64" \
+	exec env LD_LIBRARY_PATH="$P/lib" VMVGA_DUMP_DIR="$V/framedump" DXVK_LOG_PATH="${DXVK_LOG_PATH:-$V}" "$P/bin/qemu-system-x86_64" \
 		-name svga-win11 -machine q35,smm=on,vmport=on,accel=kvm \
 		-cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time -smp 4,cores=4 -m "${VM_RAM_GIB:-8}G" \
 		-global driver=cfi.pflash01,property=secure,value=on \
@@ -114,5 +115,5 @@ install)
 		-device ide-cd,drive=cd0,bus=ide.1,id=cdwin,bootindex=2
 	;;
 start) run "${2:-11}" ;;
-*) sed -n '2,22p' "$0" >&2; exit 1 ;;
+*) sed -n '2,20p' "$0" >&2; exit 1 ;;
 esac
