@@ -17,6 +17,8 @@ qemu-vmvga v1.03.
 | 0008 | — | debug tooling (frame inspector, counters, profiler), off unless enabled; see docs/debugging.md |
 | 0009 | first-person weapon and 33 other draws per frame missing | the 8 MiB per-shader limit was also used as the limit for all shaders together; Halo passes 8 MiB, later shader definitions refused silently |
 | 0010 | 31–32 fps | an accelerated clear also clears the CPU shadow, byte by byte: 52% of the main thread. Now row fills at memory speed: 45–52 fps |
+| 0011 | QEMU SIGSEGV in a screenshot (`screendump`) while a Windows 11 guest rebooted | vmvga freed or forgot scanout memory (handoff mirror, direct ScreenTarget scanout) while QEMU's console surface still pointed into it; now a placeholder surface is swapped in first |
+| 0012 | Windows 10/11 driver 9.17 stays on its D3D9-only path | it reads its feature switches as guestinfo keys over GuestRPC, which vmport never had; `VMVGA_GUESTINFO="key=value;..."` lets the host set them. Not enough yet for D3D10/11 (docs/windows11.md) |
 
 How 0005–0007 were found, as an example of the method: dump every render
 target of a frame → G-buffer correct → snapshot after each later pass →
@@ -27,6 +29,8 @@ empty → log volume uploads → the upload was rejected, and why.
 ## Known open issues
 
 - Guest S3 resume crashes QEMU (disable guest sleep).
+- Windows 11 with driver 9.17: D3D11 only at feature level 9_3 (WDDM 1.1,
+  DDI 9Ex) although vmvga advertises the DX path; see docs/windows11.md.
 - VMware driver 8.17: Halo Online crashes before its title screen.
 - A DWM composition glitch: a dialog showed a magnified icon instead of its
   contents.

@@ -14,6 +14,10 @@ like a game under Proton.
 Radeon RX 7900 (RADV). Aero works. Halo Online (ElDewrito 0.6), a D3D9 game
 with deferred lighting, renders a full match at 45–52 fps at 1024×768.
 
+**Windows 11 (2026-11-30):** installs unattended (UEFI, swtpm TPM 2.0) with
+VMware's driver 9.17.11; desktop and D3D9 (32/64-bit) work, D3D11 so far
+only at feature level 9_3. See [docs/windows11.md](docs/windows11.md).
+
 ![Halo Online on Guardian in a Windows 7 VM](docs/halo-online-guardian.png)
 
 ## How it works
@@ -42,6 +46,9 @@ More in [docs/how-it-works.md](docs/how-it-works.md).
 | `scripts/vm.sh` | defines/starts a test VM under `qemu:///session` with the vmvga device |
 | `scripts/vm-input.sh` | keyboard/mouse/screenshot automation for a libvirt VM |
 | `scripts/halo-test.sh` | an automated Halo Online test run (login, launch, match, screenshots) |
+| `scripts/win11-vm.sh`, `scripts/qmp.py` | a Windows 11 VM (UEFI, swtpm, unattended install, driver extraction, test jobs) and a QMP helper for screenshots and keys |
+| `guest/win11/` | `autounattend.xml`, first-logon setup and the in-guest test runner |
+| `guest/d3dtest/` | tiny D3D9/D3D11 smoke tests for the guest (clang + lld, no Windows SDK) |
 | `guest/umd-shim/` | our D3D9 user-mode driver shim for the guest: adds vendor formats games need (FOURCC `NULL`, DXT/ATI volume textures) in front of VMware's UMD |
 | `tools/` | debugging: frame-dump → PNG, a D3D9 shader disassembler, a profile report |
 | `docs/` | how it works, guest setup, the fixes, debugging, performance, the Windows 11 plan |

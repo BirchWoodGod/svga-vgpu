@@ -4,3 +4,5 @@ guest/umd-shim/out*/
 *.iso
 *.img
 __pycache__/
+/vm/
+guest/d3dtest/out/

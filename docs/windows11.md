@@ -1,91 +1,127 @@
-# Windows 11 guest: plan (2026-11-30, not tested in a guest yet)
+# Windows 11 guest
 
 The Windows 7 path (driver 7.14 + the `w7xum9.dll` shim) is in
-[guest-setup.md](guest-setup.md). This is what a Windows 11 guest needs on
-the same stack, what was checked on the host, and what is still open.
+[guest-setup.md](guest-setup.md). This page covers Windows 11 on the same
+stack: how to set it up, what was tested (2026-11-30), and what is still
+open.
 
-## What was checked
+![D3D9 test on Windows 11](win11-d3d9test.jpg)
 
-| Item | Result |
+## Results (2026-11-30)
+
+Windows 11 Pro build 26300 (`Win11_x64_en-us_26300.iso`), RX 7900
+host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0012, `vgpu=11`.
+
+| Test | Result |
 |---|---|
-| OVMF Secure Boot build + swtpm TPM 2.0 + vmvga | Boots to the OVMF screen at 1280×800 through vmvga (`OVMF_CODE.secboot.4m.fd`, `-machine q35,smm=on,vmport=on`, `tpm-crb` on `swtpm socket --tpm2`). OVMF's QemuVideoDxe drives vmvga as a VMware SVGA card, so Windows Setup gets a picture without extra devices. |
-| vmvga's D3D10/11 path | Implemented upstream: `vmware_vga_vgpu10.c` / `vmware_vga_vgpu11.c` (~21k lines), `SVGA_CAP_DX`, `CAP2_DX2`, `CAP2_DX3` (vgpu=11 only), SM4.1/SM5 devcaps, translated to D3D11 on DXVK. `vgpu=auto` means 11; `scripts/vm.sh` already defaults to 11. |
-| Driver tested by vmvga's author on Windows 10/11 | **SVGA 9.17.11 from VMware Tools 13.1.5** (kroese, qemus/qemu-vmvga issue #566 "Recommended drivers"). For Windows 7/8 he recommends 8.17.03 (Tools 11.3.5). |
-| That driver's INF (`vm3d.inf`, Win10 variant inside `VmVideo.cab`) | `DriverVer 06/01/2026,9.17.11.0004`; matches `PCI\VEN_15AD&DEV_0405&SUBSYS_040515AD&REV_00`, which is exactly what vmvga presents (vendor/subsystem 15AD:0405, rev 0). Windows 10 1709+ only. The UMDs are installed in the DriverStore and registered through loaders: `UserModeDriverNameWow = <DriverStore>\vm3dum_loader.dll` (three entries, the same loader each time). The `VM3D_SVGA3` section is for VMware's newer SVGA3 device (DEV_0406), which vmvga is not. |
+| Unattended install (UEFI + Secure Boot firmware, swtpm TPM 2.0, no NIC, local account) | **Works**, ~25 min to the desktop, no clicks. `guest/win11/autounattend.xml`. Windows Setup is happy with the TPM and with Secure Boot *capable* (keys not enrolled). |
+| Display during setup | vmvga through OVMF's GOP, then Basic Display at 1024×768. |
+| VMware SVGA 9.17.11 driver via `pnputil /add-driver vm3d.inf /install` | **Installs live**, no reboot needed: "VMware SVGA 3D", 9.17.11.4, status OK. |
+| Desktop (DWM) on the driver | **Works.** |
+| D3D9, 32-bit and 64-bit (`guest/d3dtest/d3d9test`) | **Works.** HAL device, VS/PS 3.0, a clear + triangle read back with the right pixels, ~370–400 fps of a trivial frame. |
+| D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. So the shim is still needed for Halo Online-type games. |
+| D3D11 (`guest/d3dtest/d3d11test`) | **Only feature level 9_3.** dxdiag: *DDI 9Ex, WDDM 1.1, feature levels 9_3/9_2/9_1*. DXGI names the adapter "Software Adapter". No D3D10/11 DDI, so no DX10/11 games yet (see below). |
+| QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
-## Does Windows 11 need VGPU10 first?
+### Why D3D11 stops at 9_3
 
-No, and it doesn't have to be built: vmvga already has it. On Windows
-10/11 the driver uses two paths at once:
+vmvga advertises the DX path (`SVGA_CAP_DX`, `CAP2_DX2/DX3`, devcaps
+`DXCONTEXT`, `SM41`, `SM5`) and the host side is up (DXVK D3D11 backend
+active). The miniport sees it and logs (over vmport's GuestRPC log channel):
+`WDDM SVGA FL11_0 (SM5) support is on`, `WDDM DX10 context is on`,
+`WDDM DX cap is on`. It still reports itself as WDDM 1.1 with only the D3D9
+DDI. Only legacy SVGA3D commands (SURFACE_COPY, CLEAR) plus DX_PRESENTBLT
+were seen.
 
-- **D3D10/11 (DWM, modern apps, DX10/11 games)** go through `vm3dum_10.dll`
-  as VGPU10/11 commands → vmvga `vgpu10/11` → DXVK D3D11. With `vgpu=9`
-  (no DX caps) the driver should fall back to D3D11 feature level 9_x over
-  its D3D9 DDI, as it does on VMware hardware version < 12. Not tested on
-  vmvga.
-- **D3D9 games** go through the D3D9 UMD `vm3dum.dll`. Whether the 9.17
-  D3D9 UMD still emits legacy SVGA3D (VGPU9) commands on a DX-capable device,
-  which would take our patched `vgpu9.c` → DXVK D3D9 path, or something else
-  is the main thing to check in the first boot (`VMVGA_DEBUG=on` shows the
-  command families).
+The driver asks the host for its feature switches as guestinfo keys
+(`guestinfo.svga.wddm.enableWDDMv2_0`, `enableDX10`, `enableDX11DDI`,
+`enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI`, ...).
+vmport answered "No value found" to all of them. **Patch 0012** lets the
+host set them (`VMVGA_GUESTINFO="svga.wddm.enableWDDMv2_0=1;..."`). Tried
+with `TRUE` and `1`: the driver reads the values (and stops asking for the
+v1.3/v1.2 fallbacks) but never logs `WDDM v2.0 enabled.` and still comes up
+as WDDM 1.1 / FL 9_3. The driver doesn't call any backdoor command vmport
+lacks (no "vmport-unimplemented" lines), so it isn't a hardware-version
+query either.
 
-Open risk: our D3D9 fixes (patches 0001–0010) were all found with driver
-7.14 on Windows 7. Driver 9.17 may send different command sequences. kroese says in issue #566 that 8.17/9.17 were the drivers he developed
-and tested with, so the upstream path is exercised with them, but Halo Online on 8.17 crashed
-before its title screen on Windows 7 (guest-setup.md), so expect new bugs.
+Next steps for D3D11, in order of cost:
+1. Find what else the miniport checks before taking the WDDM 2.0 path:
+   disassemble the `enableWDDMv2_0` use in `vm3dmp.sys` (strings next to it:
+   `WDDM v2.0 enabled.`, `WDDM v2.0 addressing mode is physical.`).
+   Likely candidates: a CAP2 bit vmvga doesn't set, `SVGA_REG_` values
+   (memory sizes, `SVGA_REG_MOB_MAX_SIZE`), or SVGA_CAP_HP_CMD_QUEUE
+   (the log says `HP Queue is off`).
+2. Try another driver on Windows 11, e.g. 8.17.03 (Tools 11.3.5, kroese's
+   pick for Windows 7/8), to see whether 9.17 is the one holding back.
+3. Ask upstream (qemus/qemu-vmvga) whether kroese ever saw FL 10/11 with
+   9.17 on Windows 10/11 (posting needs the owner's OK).
 
-What the Win7 setup can't carry over unchanged: **the shim**.
-- `install.ps1` only shims entries that start with `vm3d*`; on Windows 10+
-  the entry is a full DriverStore path, so it would skip it.
-- `umdshim.c` (`target_path`) only loads a plain file name from the system
-  directory; the real UMD now lives in
-  `C:\Windows\System32\DriverStore\FileRepository\vm3d.inf_amd64_*\`. It
-  needs to accept a path under that directory, and nowhere else.
-- The Windows 8+ D3D9 runtime calls `pfnCreateResource2` when a UMD has it;
-  the shim only hooks `CreateResource`, so its resource fix-ups could be
-  bypassed. Hook both.
-- Format list (`GetCaps`) changes should carry over.
+## The shim on Windows 10/11
 
-## Plan
+What `guest/umd-shim` needs before it works there (not done yet):
 
-1. **ISO.** The owner downloads Windows 11 x64 English (United States) from
-   https://www.microsoft.com/software-download/windows11 in a browser (the
-   automated Fido-style request is refused, see VGPU.md) or pastes the link;
-   check its SHA-256 against the list on that page.
-2. **Firmware and TPM.** Add a UEFI mode to `scripts/vm.sh` (libvirt
-   session supports both): `<os firmware='efi'>` with
-   `OVMF_CODE.secboot.4m.fd` + a per-VM copy of `OVMF_VARS.4m.fd`,
-   `<features><smm state='on'/>`, and
-   `<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>`
-   (libvirt runs `/usr/sbin/swtpm` as the user, state under
-   `~/.config/libvirt/swtpm`; to keep everything in the workspace, run QEMU
-   directly with our own `swtpm socket` instead, as in the test above).
-   Note: UNIX socket paths must stay under 108 bytes.
-   - Arch's `OVMF_VARS.4m.fd` has no keys enrolled: Secure Boot is
-     *capable* but off, which Windows 11 Setup accepts. To turn it on,
-     enroll Microsoft's keys into the VM's vars copy with `virt-fw-vars`
-     (`pip install virt-firmware` into `~/claude-workspace/work/venv`),
-     including the 2023 CAs: the 2011 Microsoft CAs expired in June/October
-     2026, and new boot media is signed by "Windows UEFI CA 2023".
-3. **Install.** 64 GB qcow2 in `~/claude-workspace/vms/` (not in git),
-   8 GB RAM, 4 vCPUs, `vgpu=11`, no NIC (local account; with an
-   `autounattend.xml` no Microsoft account screen). SATA disk works with
-   Windows' in-box drivers.
-4. **Driver.** Extract `VmVideo.cab` from VMware Tools 13.1.5
-   (`packages.vmware.com/tools/releases/13.1.5/windows/`): `7z x` the ISO's
-   `setup.exe`, `cabextract VmVideo.cab`, keep the `*_Win10.<GUID>` files,
-   strip the leading `_` and the `_Win10.<GUID>` suffix, rename `_debug` /
-   `_stats` to `-debug` / `-stats` as the INF names them. In the guest:
-   `pnputil /add-driver vm3d.inf /install`, reboot. The Tools installer
-   refuses non-VMware hypervisors, so don't use it.
-5. **First tests, in order:** DWM/desktop with vgpu=11 → dxdiag (feature
-   levels, DDI version) → a D3D9 test (dxdiag's D3D9 test or Halo Online) →
-   a D3D11 sample. Repeat the desktop with vgpu=9 to see whether the 9_x
-   fallback works. Capture `VMVGA_DEBUG=on` logs for each.
-6. **Shim port** (above), then Halo Online as the D3D9 regression test.
-7. Disable sleep as on Windows 7 (S3 resume crash still unfixed).
-   Windows 11 new installs turn on Memory Integrity (HVCI); the VMware
-   driver is WHQL-signed, but check Device Manager if 3D is missing.
+1. **Target path.** On Windows 10 1709+ the adapter's
+   `UserModeDriverName`/`UserModeDriverNameWow` hold full DriverStore paths
+   (three identical entries: `...\FileRepository\vm3d.inf_amd64_<hash>\vm3dum_loader.dll`
+   / `vm3dum64_loader.dll`). `install.ps1` skips them (`$names[0] -like
+   'vm3d*'` fails on a path) and `umdshim.c` `target_path()` only accepts a
+   plain file name in a 64-character buffer. Accept a path only if it is
+   under `%SystemRoot%\System32\DriverStore\FileRepository\vm3d.inf_amd64_`
+   (WOW64 doesn't redirect DriverStore), with a ≥ 260-character buffer.
+   Target the loader, as the registry does.
+2. **CreateResource2.** The Windows 8+ D3D9 runtime calls
+   `pfnCreateResource2` (slot 128 of `D3DDDI_DEVICEFUNCS`; `pfnCreateResource`
+   is slot 37, as `ddi.h` already has) when the UMD provides it. Hook both;
+   `D3DDDIARG_CREATERESOURCE2` starts with the same members as
+   `D3DDDIARG_CREATERESOURCE` (plus `Flags2` at the end, per Microsoft's
+   docs: check against the WDK header before relying on it).
+3. **64-bit.** Windows 11 games are mostly 64-bit, and 9.17's 64-bit UMD
+   lacks the same formats. Build the shim for x86-64 too and install it
+   into `UserModeDriverName` as well. Two 64-bit bugs to fix first:
+   `HKEY_LOCAL_MACHINE` is defined as `(HKEY)(unsigned long)0x80000002`,
+   which zero-extends on Win64 (it must be sign-extended,
+   `(HKEY)(intptr_t)(int)0x80000002`), and the `(UINT)` pointer casts in the
+   log lines truncate.
+4. Formats: same additions as on Windows 7 (NULL, block-compressed volume
+   textures); `GetCaps` handling should carry over unchanged.
+
+## How to set it up
+
+`scripts/win11-vm.sh` runs QEMU directly (no libvirt), with UEFI, a swtpm
+TPM, no NIC, headless; `scripts/qmp.py` takes screenshots and types.
+VM files go to `VM_DIR` (default `./vm/win11`, git-ignored).
+
+```sh
+scripts/build.sh
+scripts/win11-vm.sh driver VMware-tools-windows-13.1.5-25544008.iso   # from packages.vmware.com
+scripts/win11-vm.sh setup-iso
+W11_ISO=Win11_x64_en-us.iso scripts/win11-vm.sh install &
+for i in $(seq 20); do scripts/qmp.py key ret; sleep 0.5; done      # "press any key to boot from CD"
+scripts/qmp.py shot setup.png
+```
+
+Setup installs unattended (`guest/win11/autounattend.xml`: GPT, Windows 11
+Pro with Microsoft's generic installation key, which doesn't activate, local
+account `svga`/`svga` with auto-logon, no network). At first logon,
+`firstlogon.cmd` turns off sleep (QEMU still crashes on S3 resume with
+vmvga) and registers `runner.ps1`. That runner runs `\svga\job\job.ps1`
+from any CD once per `id.txt`. The first job on the setup CD installs the
+driver with `pnputil` and reboots.
+
+Tests: build `guest/d3dtest` (`./build.sh`, clang + lld, no SDK), put the
+`.exe`s and `guest/win11/test-job.ps1` (as `job.ps1`) in a directory,
+`scripts/win11-vm.sh job DIR`, then `SETUP_ISO=vm/win11/job-DIR.iso
+scripts/win11-vm.sh start`. Logs land on the XFER disk:
+`mcopy -i vm/win11/xfer.img@@1M '::/logs/*' .`
+
+Notes:
+- Arch's `OVMF_VARS.4m.fd` has no keys enrolled (Secure Boot capable, off),
+  which Setup accepts. To turn Secure Boot on, enroll Microsoft's keys into
+  the VM's `vars.fd` with `virt-fw-vars` (pip `virt-firmware`), including
+  the 2023 CAs: the 2011 Microsoft CAs expired in 2026.
+- The Tools installer refuses non-VMware hypervisors; `pnputil` is the way.
+- Windows 11 may turn on Memory Integrity (HVCI) on new installs; whether it
+  is on in this VM wasn't checked (the driver loads either way here).
 
 Not possible on this stack, whatever we do: **D3D12** (VMware's driver has
 no D3D12 UMD), **guest OpenGL/Vulkan** (vmvga ignores VMware's GL path), and
