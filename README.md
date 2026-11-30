@@ -16,7 +16,8 @@ with deferred lighting, renders a full match at 45–52 fps at 1024×768.
 
 **Windows 11 (2026-11-30):** installs unattended (UEFI, swtpm TPM 2.0) with
 VMware's driver 9.17.11; desktop and D3D9 (32/64-bit) work, and the D3D9
-shim now works there in both bitnesses. D3D11 so far only at feature level 9_3. See [docs/windows11.md](docs/windows11.md).
+shim now works there in both bitnesses. D3D11 at feature level 11_0 works
+with an opt-in, experimental setting (`WIN11_D3D11=1`). See [docs/windows11.md](docs/windows11.md).
 
 ![Halo Online on Guardian in a Windows 7 VM](docs/halo-online-guardian.png)
 

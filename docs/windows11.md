@@ -10,7 +10,7 @@ open.
 ## Results (2026-11-30)
 
 Windows 11 Pro build 26300 (`Win11_x64_en-us_26300.iso`), RX 7900
-host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0013, `vgpu=11`.
+host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014, `vgpu=11`.
 
 | Test | Result |
 |---|---|
@@ -20,48 +20,73 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0013, `vgpu=11`.
 | Desktop (DWM) on the driver | **Works.** |
 | D3D9, 32-bit and 64-bit (`guest/d3dtest/d3d9test`) | **Works.** HAL device, VS/PS 3.0, a clear + triangle read back with the right pixels, ~370–400 fps of a trivial frame. |
 | D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. The ported shim adds them (below). |
-| D3D11 (`guest/d3dtest/d3d11test`) | **Only feature level 9_3.** dxdiag: *DDI 9Ex, WDDM 1.1, feature levels 9_3/9_2/9_1*. DXGI names the adapter "Software Adapter". No D3D10/11 DDI, so no DX10/11 games yet (see below). |
+| D3D11, default settings | Only feature level 9_3 (dxdiag: DDI 9Ex, WDDM 1.1, FL 9_3/9_2/9_1). |
+| D3D11 with `WIN11_D3D11=1` (patches 0012–0014, opt-in) | **Feature level 11_0 on "VMware SVGA 3D"**: dxdiag *WDDM 1.3, DDI 11.2, feature levels 11_0, 10_1, 10_0, 9_3, 9_2, 9_1*; `d3d11test` compiles SM 4.0 shaders, draws, reads back the right pixels. D3D9 still works in that mode. Details below. |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
-### Why D3D11 stops at 9_3 (investigated 2026-11-30, still open)
+![D3D11 test on Windows 11](win11-d3d11test.jpg)
 
-**What the miniport needs.** Disassembling `vm3dmp.sys` 9.17.11 (the code
-that logs `WDDM v2.0 enabled.` / `v1.3` / `v1.2`): it picks WDDM 2.0 or
-1.3, the modes with the D3D10/11 driver interface, only if all of these
-hold. Otherwise it stays WDDM 1.1 with only the D3D9 DDI.
-- Windows ≥ 10.0 (an OS-version table checked with `RtlVerifyVersionInfo`)
-- config `svga.wddm.enableWDDMv2_0` (default on) or `enableWDDMv1_3`,
-  and `svga.wddm.directFlip` (default on) for 2.0
-- `SVGA_CAP_COMMAND_BUFFERS` + `CMD_BUFFERS_2` + `GBOBJECTS` +
-  `SVGA_CAP_DX`, devcap `DXCONTEXT`, and the `enableDX10`/`enableDXCap`
-  config (default on). vmvga has all of these.
-- CAP2 `OTABLE_PTDEPTH_2`, `CB_MAX_SIZE_4MB`, `DX3` (vmvga has them with
-  `vgpu=11`), devcap 260 `MAX_FORCED_SAMPLE_COUNT` ≥ 1 (vmvga: 8)
-- **CAP2 `SVGA_CAP2_VIDEO_BLT` (0x10000): vmvga doesn't advertise it.**
-  That is the gate.
+### D3D11: root cause and fix (2026-11-30)
 
-**Experiments** (patch 0013 adds `VMVGA_CAP2_EXTRA=0x10000`, opt-in;
-patch 0012 `VMVGA_GUESTINFO` sets the config keys):
+Three things stood between VMware's 9.17.11 driver and D3D10/11 on vmvga.
+Each was found by measurement in the guest (`guest/d3dtest/gpuinfo.c`
+queries `D3DKMTQueryAdapterInfo` and the D3D11 runtime;
+`guest/d3dtest/umdprobe.c` is a logging pass-through registered in the
+D3D10/11 `UserModeDriverName` slots) and by disassembling the driver.
 
-| Setting | Result |
-|---|---|
-| default (9.17.11) | WDDM 1.1, DDI 9Ex, FL 9_3/9_2/9_1. D3D9 OK. |
-| `VMVGA_CAP2_EXTRA=0x10000` | miniport logs `WDDM v2.0 enabled.`, then the adapter fails with **Code 43** (CM_PROB_FAILED_POST_START) and Windows falls back to Basic Display + WARP. vmvga logs no command errors; the same with and without the shim; verbose miniport logging shows nothing before `unloaded`. |
-| + `svga.wddm.enableWDDMv2_0=FALSE;svga.wddm.enableWDDMv1_3=TRUE` | **WDDM 1.3, adapter OK, dxdiag DDI 11.2**, but feature levels still 9_3/9_2/9_1. The D3D11 runtime still goes through the D3D9 UMD (10level9: it asks `DXUM_09` for caps 45/46, `GET_ARCHITECTURE_INFO` / `GET_SHADER_MIN_PRECISION_SUPPORT`); the D3D10/11 UMD (`vm3dum64_10.dll`) never logs, i.e. is never used. |
-| + `enableDX11DDI`, `enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI` = TRUE | no change |
-| driver 8.17.03 (Tools 11.3.5; INF `NTamd64.6.1`, installs on Windows 11) | WDDM 1.1, DDI 9Ex, FL 9_3, D3D9 OK; lacks NULL/DXT-volume like 9.17. Its miniport knows only up to WDDM 1.2. |
+1. **The miniport's WDDM mode.** `vm3dmp.sys` offers its WDDM 1.3/2.0
+   modes (the ones with the D3D10/11 DDI) only when `SVGA_REG_CAP2` has
+   `SVGA_CAP2_VIDEO_BLT` (0x10000). Everything else it checks is there:
+   Windows ≥ 10, `SVGA_CAP_DX`, `CMD_BUFFERS_2`, `GBOBJECTS`, CAP2 `DX3`,
+   `CB_MAX_SIZE_4MB`, `OTABLE_PTDEPTH_2`, devcaps `DXCONTEXT` and
+   `MAX_FORCED_SAMPLE_COUNT`, config keys on by default. vmvga doesn't set
+   VIDEO_BLT (it implements none of the video commands behind it).
+   **Patch 0013** `VMVGA_CAP2_EXTRA=0x10000` adds it.
+   - WDDM 2.0 then fails with **Code 43** after start (still open; vmvga
+     sees no bad commands, verbose miniport logging shows nothing before
+     `unloaded`, and it happens without the shim and with the fixed devcaps).
+   - **WDDM 1.3** works: `VMVGA_GUESTINFO="svga.wddm.enableWDDMv2_0=FALSE;svga.wddm.enableWDDMv1_3=TRUE"`
+     (patch 0012). The adapter is OK, dxdiag DDI 11.2, but feature levels
+     still 9_x because of 2 and 3.
+2. **The D3D10/11 user-mode driver rejects vmvga's format caps.**
+   `vm3dum64_10.dll` (reached through `vm3dum64_loader.dll`'s
+   `OpenAdapter10_2` → `OpenAdapterWrapper`) computes the feature level it
+   offers from a table of devcap requirements (four tiers, 11_1 to 10_0,
+   ~110 entries each; at 0x180061950 in 9.17.11). Six D3D10 formats were
+   below what every tier requires:
 
-Advertising VIDEO_BLT is not safe as a default: vmvga implements none of
-the video-processor commands it announces. Next steps:
-1. Find why the D3D11 runtime doesn't open `vm3dum64_10.dll` in WDDM 1.3
-   mode: what `vm3dum64_loader.dll`'s `OpenAdapter10_2` checks (it may ask
-   the miniport through an escape), and whether the second/third
-   `UserModeDriverName` entries are used at all. Disassemble the loader.
-2. Find what fails after start in WDDM 2.0 (Code 43). That needs a kernel
-   debugger on the guest (serial KD through QEMU, host WinDbg) or more
-   disassembly around the miniport's start path.
-3. Ask upstream whether VGPU10 on Windows 10/11 was ever seen working
-   (posting needs the owner's OK).
+   | devcap | VMware/required | vmvga (DXVK on RADV) |
+   |---|---|---|
+   | 148–151 `DXFMT_R32G32B32_{TYPELESS,FLOAT,UINT,SINT}` | 0xe1 / 0x1e3 (incl. VOLUME 0x80) | 0x61 / 0x163 |
+   | 198 `DXFMT_R8G8_B8G8_UNORM`, 199 `DXFMT_G8R8_G8B8_UNORM` | 0xe3 | 0 |
+
+   vmvga starts from VMware's masks and drops bits DXVK's
+   `CheckFormatSupport` doesn't confirm (RGB32 3D textures and the packed
+   4:2:2 formats aren't supported there). So the UMD's
+   `GetSupportedVersions` returned **0 DDI versions** and
+   `3DPIPELINESUPPORT` 0, and the runtime used 10level9 through the D3D9
+   UMD. **Patch 0014** `VMVGA_DEVCAP_OVERRIDE="148=0xe1,149=0x1e3,150=0x1e3,151=0x1e3,198=0xe3,199=0xe3"`
+   reports VMware's values. The UMD then reports 7 DDI versions (10.0 to
+   11.x) and pipeline levels 10_0/10_1/11_0. This claims support the host
+   doesn't have: a guest that really creates an RGB32 volume texture or an
+   R8G8_B8G8 resource can fail on the host. Real fix for later: emulate
+   those formats in vmvga (e.g. RGB32 3D as RGBA32, 4:2:2 via conversion).
+3. **DXGI's adapter cache.** `HKLM\SOFTWARE\Microsoft\DirectX\{adapter}\MaxD3D11FeatureLevel`
+   (keyed to the driver version) still said 0x9300 from the D3D9-only
+   mode, so the D3D11 runtime returned `DXGI_ERROR_UNSUPPORTED` for 10_0+
+   without calling the UMD at all. Delete it once
+   (`guest/win11/enable-d3d11.ps1`); it isn't rewritten with the wrong
+   value afterwards.
+
+**How to use:** `WIN11_D3D11=1 scripts/win11-vm.sh start` sets 0012–0014's
+variables; run `guest/win11/enable-d3d11.ps1` in the guest once. Opt-in
+and experimental for now: the whole D3D10/11 path of vmvga (VGPU10/11 →
+DXVK D3D11) is only tested with `d3d11test` so far.
+
+Also tried: driver 8.17.03 on Windows 11 (WDDM 1.1, FL 9_3; its miniport
+only goes up to WDDM 1.2), the UMD config keys `enableDX11DDI`,
+`enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI`
+(no effect on the outcome).
 
 ## The shim on Windows 10/11 (works, 2026-11-30)
 

@@ -17,7 +17,9 @@
 #               runner executes \svga\job\job.ps1 from any CD once per \svga\job\id.txt
 #   VM_RAM_GIB  guest RAM (default 8); VM_DISK_GIB (default 80)
 #   VMVGA_DEBUG on|off; VMVGA_GUESTINFO "key=value;..." (patch 0012);
-#   VMVGA_CAP2_EXTRA (patch 0013, experimental). DXVK logs go to VM_DIR.
+#   VMVGA_CAP2_EXTRA (patch 0013), VMVGA_DEVCAP_OVERRIDE (patch 0014).
+#   WIN11_D3D11=1  opt-in preset for D3D10/11 with VMware's 9.17 driver (WDDM 1.3,
+#               feature level 11_0; see docs/windows11.md). DXVK logs go to VM_DIR.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -73,6 +75,15 @@ job() { # DIR with job.ps1 (+ files) -> job ISO; id = directory name
 
 run() { # [vgpu] [extra qemu args...]
 	local vgpu=${1:-11}
+	if [[ ${WIN11_D3D11:-0} == 1 ]]; then
+		# Experimental, claims host support vmvga/DXVK may lack (docs/windows11.md):
+		# CAP2 VIDEO_BLT gates the driver's WDDM 1.3/2.0 path; WDDM 2.0 still fails
+		# (Code 43), so ask for 1.3; six DXFMT devcaps at VMware's values so the D3D10/11
+		# UMD offers 10_0..11_0.
+		export VMVGA_CAP2_EXTRA=${VMVGA_CAP2_EXTRA:-0x10000}
+		export VMVGA_DEVCAP_OVERRIDE=${VMVGA_DEVCAP_OVERRIDE:-148=0xe1,149=0x1e3,150=0x1e3,151=0x1e3,198=0xe3,199=0xe3}
+		export VMVGA_GUESTINFO="svga.wddm.enableWDDMv2_0=FALSE;svga.wddm.enableWDDMv1_3=TRUE${VMVGA_GUESTINFO:+;$VMVGA_GUESTINFO}"
+	fi
 	shift || true
 	[[ -x $P/bin/qemu-system-x86_64 ]] || { echo "error: run scripts/build.sh first" >&2; exit 1; }
 	[[ -f $V/disk.qcow2 ]] || { echo "error: no $V/disk.qcow2 (run install)" >&2; exit 1; }
@@ -115,5 +126,5 @@ install)
 		-device ide-cd,drive=cd0,bus=ide.1,id=cdwin,bootindex=2
 	;;
 start) run "${2:-11}" ;;
-*) sed -n '2,20p' "$0" >&2; exit 1 ;;
+*) sed -n '2,22p' "$0" >&2; exit 1 ;;
 esac

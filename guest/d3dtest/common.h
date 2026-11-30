@@ -35,7 +35,7 @@ __declspec(dllimport) LRESULT WINAPI DefWindowProcW(HWND, UINT, WPARAM, LPARAM);
 __declspec(dllimport) int printf(const char *, ...);
 __declspec(dllimport) void exit(int);
 
-static HWND make_window(const WCHAR *title, int cw, int ch)
+static inline HWND make_window(const WCHAR *title, int cw, int ch)
 {
 	WNDCLASSW wc = {0};
 	wc.proc = DefWindowProcW;
@@ -48,7 +48,7 @@ static HWND make_window(const WCHAR *title, int cw, int ch)
 	return h;
 }
 
-static void pump(void)
+static inline void pump(void)
 {
 	MSG m;
 	while (PeekMessageW(&m, 0, 0, 0, 1)) {

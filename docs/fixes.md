@@ -19,7 +19,8 @@ qemu-vmvga v1.03.
 | 0010 | 31–32 fps | an accelerated clear also clears the CPU shadow, byte by byte: 52% of the main thread. Now row fills at memory speed: 45–52 fps |
 | 0011 | QEMU SIGSEGV in a screenshot (`screendump`) while a Windows 11 guest rebooted | vmvga freed or forgot scanout memory (handoff mirror, direct ScreenTarget scanout) while QEMU's console surface still pointed into it; now a placeholder surface is swapped in first |
 | 0012 | Windows 10/11 driver 9.17 stays on its D3D9-only path | it reads its feature switches as guestinfo keys over GuestRPC, which vmport never had; `VMVGA_GUESTINFO="key=value;..."` lets the host set them. Not enough yet for D3D10/11 (docs/windows11.md) |
-| 0013 | (experiment) the 9.17 miniport only offers the D3D10/11 DDI with CAP2 `VIDEO_BLT` | `VMVGA_CAP2_EXTRA` ORs extra CAP2 bits in; off by default because vmvga doesn't implement the video commands (docs/windows11.md) |
+| 0013 | (opt-in) the 9.17 miniport only offers the D3D10/11 DDI with CAP2 `VIDEO_BLT` | `VMVGA_CAP2_EXTRA` ORs extra CAP2 bits in; off by default because vmvga doesn't implement the video commands (docs/windows11.md) |
+| 0014 | (opt-in) Windows 10/11 D3D11 stuck at 10level9: VMware's D3D10/11 UMD offers no feature level ≥ 10_0 | six DXFMT devcaps (R32G32B32_*, R8G8_B8G8, G8R8_G8B8) below VMware's values because DXVK doesn't confirm them; `VMVGA_DEVCAP_OVERRIDE` reports chosen values. Claims support the host lacks (docs/windows11.md) |
 
 How 0005–0007 were found, as an example of the method: dump every render
 target of a frame → G-buffer correct → snapshot after each later pass →
@@ -30,9 +31,10 @@ empty → log volume uploads → the upload was rejected, and why.
 ## Known open issues
 
 - Guest S3 resume crashes QEMU (disable guest sleep).
-- Windows 11 with driver 9.17: D3D11 only at feature level 9_3. The miniport
-  needs CAP2 VIDEO_BLT for its D3D10/11 path; with it, WDDM 2.0 fails
-  (Code 43) and WDDM 1.3 stays at 9_x. See docs/windows11.md.
+- Windows 11 with driver 9.17: D3D11 at feature level 11_0 needs the opt-in
+  0012–0014 settings (`WIN11_D3D11=1`), which claim VIDEO_BLT and six formats
+  vmvga/DXVK don't really support; WDDM 2.0 mode still fails with Code 43.
+  See docs/windows11.md.
 - VMware driver 8.17: Halo Online crashes before its title screen.
 - A DWM composition glitch: a dialog showed a magnified icon instead of its
   contents.
