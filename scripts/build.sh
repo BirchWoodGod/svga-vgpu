@@ -68,7 +68,16 @@ if [[ ! -d qemu-$QEMU_VER ]]; then
 	# Our fixes to vmvga (patches/vmvga), applied in order before the overlay copy.
 	for p in "$ROOT"/patches/vmvga/*.patch; do
 		[[ -e $p ]] || continue
-		git -C vmvga apply --check "$p" 2>/dev/null && git -C vmvga apply "$p" && echo "   applied ${p##*/}"
+		if git -C vmvga apply --check "$p" 2>/dev/null; then
+			git -C vmvga apply "$p" && echo "   applied ${p##*/}"
+		elif git -C vmvga apply --reverse --check "$p" 2>/dev/null; then
+			echo "   already applied ${p##*/}"
+		else
+			# A silently skipped fix builds a QEMU that looks fine but isn't.
+			echo "error: ${p##*/} does not apply to vmvga $VMVGA_TAG" >&2
+			git -C vmvga apply --check "$p" >&2 || true
+			exit 1
+		fi
 	done
 	cp -r vmvga/hw/. "qemu-$QEMU_VER/hw/"
 fi

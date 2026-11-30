@@ -44,7 +44,7 @@ More in [docs/how-it-works.md](docs/how-it-works.md).
 | `scripts/halo-test.sh` | an automated Halo Online test run (login, launch, match, screenshots) |
 | `guest/umd-shim/` | our D3D9 user-mode driver shim for the guest: adds vendor formats games need (FOURCC `NULL`, DXT/ATI volume textures) in front of VMware's UMD |
 | `tools/` | debugging: frame-dump → PNG, a D3D9 shader disassembler, a profile report |
-| `docs/` | how it works, guest setup, the fixes, debugging, performance |
+| `docs/` | how it works, guest setup, the fixes, debugging, performance, the Windows 11 plan |
 
 ## Quick start
 
