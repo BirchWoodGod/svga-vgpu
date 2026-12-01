@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Windows 11 VM with the vmvga 3D device: UEFI (OVMF Secure Boot build),
-# TPM 2.0 (swtpm), no network card, headless; drive it with scripts/qmp.py
+# TPM 2.0 (swtpm), no network card unless VM_NET=user, headless; drive it with scripts/qmp.py
 # (screenshots, keys). QEMU is run directly, not through libvirt, so
 # everything stays in VM_DIR. See docs/windows11.md.
 #
@@ -18,8 +18,14 @@
 #   VM_RAM_GIB  guest RAM (default 8); VM_DISK_GIB (default 80)
 #   VMVGA_DEBUG on|off; VMVGA_GUESTINFO "key=value;..." (patch 0012);
 #   VMVGA_CAP2_EXTRA (patch 0013), VMVGA_DEVCAP_OVERRIDE (patch 0014).
+#   VM_NET      none (default: no network card) or user: an e1000e card on QEMU's
+#               user-mode network (slirp: NAT, outgoing only, no host ports forwarded;
+#               note the guest can still reach host services on 10.0.2.2)
+#   VM_CACHE_DIR  Mesa/DXVK shader caches (default VM_DIR/cache; never ~/.cache)
+#   VM_DISPLAY  QEMU -display backend (default none: headless; gtk for a window)
 #   WIN11_D3D11=1  opt-in preset for D3D10/11 with VMware's 9.17 driver (WDDM 1.3,
-#               feature level 11_0; see docs/windows11.md). DXVK logs go to VM_DIR.
+#               feature level 11_0; see docs/windows11.md). DXVK logs go to VM_DIR,
+#               but vmvga silences them unless VMVGA_DEBUG=on.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,10 +99,20 @@ run() { # [vgpu] [extra qemu args...]
 		echo 'start=2048, type=c' | sfdisk -q "$V/xfer.img"
 		mformat -i "$V/xfer.img@@1M" -F -v XFER ::
 	fi
+	local nic
+	case ${VM_NET:-none} in
+	none) nic=(-nic none) ;;
+	user) nic=(-nic user,model=e1000e) ;; # Windows 11 has the e1000e driver inbox
+	*) echo "error: VM_NET must be none or user" >&2; exit 1 ;;
+	esac
 	mkdir -p "$V/tpm"
 	/usr/sbin/swtpm socket --tpm2 --tpmstate dir="$V/tpm" --ctrl type=unixio,path="$V/tpm.sock" \
 		--terminate --daemon --pid file="$V/swtpm.pid" --log file="$V/swtpm.log"
-	exec env LD_LIBRARY_PATH="$P/lib" VMVGA_DUMP_DIR="$V/framedump" DXVK_LOG_PATH="${DXVK_LOG_PATH:-$V}" "$P/bin/qemu-system-x86_64" \
+	# Keep Mesa's and DXVK's shader caches in VM_DIR, not in ~/.cache.
+	local cache=${VM_CACHE_DIR:-$V/cache}
+	mkdir -p "$cache/mesa"
+	exec env LD_LIBRARY_PATH="$P/lib" XDG_CACHE_HOME="$cache" MESA_SHADER_CACHE_DIR="$cache/mesa" \
+		DXVK_STATE_CACHE_PATH="$cache" VMVGA_DUMP_DIR="$V/framedump" DXVK_LOG_PATH="${DXVK_LOG_PATH:-$V}" "$P/bin/qemu-system-x86_64" \
 		-name svga-win11 -machine q35,smm=on,vmport=on,accel=kvm \
 		-cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time -smp 4,cores=4 -m "${VM_RAM_GIB:-8}G" \
 		-global driver=cfi.pflash01,property=secure,value=on \
@@ -109,7 +125,7 @@ run() { # [vgpu] [extra qemu args...]
 		-device usb-tablet,bus=xhci.0 \
 		-vga none -device "vmvga,3d=on,vgpu=$vgpu,vgamem_mb=128,surface_mb=${VMVGA_SURFACE_MB:-2048},debug=${VMVGA_DEBUG:-off},bus=pcie.0,addr=0x10" \
 		-device ich9-intel-hda -device hda-duplex,audiodev=snd0 -audiodev none,id=snd0 \
-		-nic none -display none -qmp unix:"$V/qmp.sock",server=on,wait=off "$@"
+		"${nic[@]}" -display "${VM_DISPLAY:-none}" -qmp unix:"$V/qmp.sock",server=on,wait=off "$@"
 }
 
 case ${1:-} in
@@ -126,5 +142,5 @@ install)
 		-device ide-cd,drive=cd0,bus=ide.1,id=cdwin,bootindex=2
 	;;
 start) run "${2:-11}" ;;
-*) sed -n '2,22p' "$0" >&2; exit 1 ;;
+*) sed -n '2,28p' "$0" >&2; exit 1 ;;
 esac

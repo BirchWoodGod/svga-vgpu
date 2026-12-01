@@ -22,6 +22,7 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014, `vgpu=11`.
 | D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. The ported shim adds them (below). |
 | D3D11, default settings | Only feature level 9_3 (dxdiag: DDI 9Ex, WDDM 1.1, FL 9_3/9_2/9_1). |
 | D3D11 with `WIN11_D3D11=1` (patches 0012–0014, opt-in) | **Feature level 11_0 on "VMware SVGA 3D"**: dxdiag *WDDM 1.3, DDI 11.2, feature levels 11_0, 10_1, 10_0, 9_3, 9_2, 9_1*; `d3d11test` compiles SM 4.0 shaders, draws, reads back the right pixels. D3D9 still works in that mode. Details below. |
+| Real workloads: Unigine Heaven 4.0, Valley 1.0 (D3D11 and D3D9, `WIN11_D3D11=1`) | **Run, no crashes.** D3D11 correct incl. tessellation: Heaven 42.5 fps, Valley 28.7 (1024×768 medium). D3D9 46.7 / 36.7 but no sky dome (open, not vmvga's). See "Real workloads" below. |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
 ![D3D11 test on Windows 11](win11-d3d11test.jpg)
@@ -80,8 +81,9 @@ D3D10/11 `UserModeDriverName` slots) and by disassembling the driver.
 
 **How to use:** `WIN11_D3D11=1 scripts/win11-vm.sh start` sets 0012–0014's
 variables; run `guest/win11/enable-d3d11.ps1` in the guest once. Opt-in
-and experimental for now: the whole D3D10/11 path of vmvga (VGPU10/11 →
-DXVK D3D11) is only tested with `d3d11test` so far.
+and experimental for now: the D3D10/11 path of vmvga (VGPU10/11 → DXVK
+D3D11) is tested with `d3d11test` and with Unigine Heaven and Valley (below,
+"Real workloads").
 
 Also tried: driver 8.17.03 on Windows 11 (WDDM 1.1, FL 9_3; its miniport
 only goes up to WDDM 1.2), the UMD config keys `enableDX11DDI`,
@@ -139,11 +141,97 @@ What changed:
 Not re-tested on Windows 7 after the port (no Windows 7 VM since the
 wipe); the plain-name path there is unchanged in logic.
 
+## Real workloads: Unigine Heaven 4.0 and Valley 1.0 (2026-11-30)
+
+Free benchmarks from Unigine's own server (`assets.unigine.com/d/Unigine_Heaven-4.0.exe`,
+SHA-256 497865a0…0e5f, unsigned; `Unigine_Valley-1.0.exe`, 312b2a43…ed75,
+signed by UNIGINE LLC), downloaded inside the guest over `VM_NET=user`,
+installed silently (`/VERYSILENT /DIR=C:\bench\...`). Both are **32-bit
+only** on Windows, so only the 32-bit shim matters. They aren't in the repo.
+Runs are automated with `guest/bench/bench-job.ps1` (a `runs.txt` per
+job): Unigine's own benchmark mode (`-extern_define PHORONIX,...`), which
+plays the fixed camera path once (Heaven 261 s, Valley 189 s) and writes
+average fps to `%USERPROFILE%\<Heaven|Valley>\log.html`. 1024×768
+windowed, quality medium, no AA, Heaven tessellation off unless noted.
+Host Ryzen 9 7950X + RX 7900 XT (RADV), guest 4 vCPUs / 8 GB, QEMU 11.1.1 +
+vmvga + 0001–0015, `WIN11_D3D11=1` unless noted.
+
+| Benchmark | API | Driver mode | Shim | fps (2nd run, warm) | Rendering |
+|---|---|---|---|---|---|
+| Heaven, medium | D3D11 (FL 11_0) | WDDM 1.3 | – | **42.5** (1st run 37.3) | correct (sky, fog, DoF, shadows) |
+| Heaven, high + tessellation normal | D3D11 | WDDM 1.3 | – | 22.1 (cold, single run) | correct, tessellation works |
+| Heaven, medium | D3D9 | WDDM 1.3 | no | **46.7** (45.9) | no sky dome (see below) |
+| Heaven, medium | D3D9 | WDDM 1.3 | yes | **43.5** (40.6) | same |
+| Valley, medium | D3D11 | WDDM 1.3 | – | **28.7** (27.2) | correct (sky, clouds, rain, sunset) |
+| Valley, medium | D3D9 | WDDM 1.3 | no | **36.7** (35.6) | distant/sky scenes washed out |
+| Valley, medium | D3D9 | WDDM 1.3 | yes | **38.5** (36.5) | same |
+| Heaven, medium | D3D9 | WDDM 1.1 (no preset) | yes / no | 17.6 / 21.5 (single runs) | same as WDDM 1.3 |
+| Valley, medium | D3D9 | WDDM 1.1 (no preset) | yes / no | 16.4 / 24.7 (single runs) | same |
+
+No crashes, no Unigine errors, no Windows application/display errors in
+any run. Patch 0015 reported **no** use of the six overridden formats, so
+these programs don't depend on support we only pretend to have.
+
+**Measurement notes.** The first run of each API after a QEMU start (or
+with an empty shader cache) is 10–50% slower: DXVK compiles pipelines as
+new shaders show up. The first round of runs (D3D11 Heaven 35.9, D3D9
+Heaven 28.2/32.9, Valley 13.0/13.5/23.0) was also made with the NIC on,
+right after installing software, likely with Windows Update / Defender busy
+in the background; those numbers aren't comparable and are superseded by
+the table. Second runs agree within ~3%. The WDDM 1.1 rows are single runs
+(the shim one with a freshly emptied shader cache), so their shim/no-shim
+difference isn't meaningful.
+
+**Host load** (warm runs, `top` sampled every 15 s): RX 7900 busy ~21%
+(~12% idle, it also drives the host desktop), QEMU main thread ~36%, each
+vCPU ~19%. Nothing saturated: as on Windows 7 (performance.md), the limit
+is serialization between guest and vmvga, not GPU or CPU throughput.
+
+**What the driver modes mean for D3D9.** With `WIN11_D3D11=1` (WDDM 1.3),
+VMware's 9.17 D3D9 driver no longer emits VGPU9 commands: it translates
+D3D9 to the DX (VGPU10) command set, which vmvga runs on DXVK's D3D11. That
+path is **1.5–2.2× faster** than WDDM 1.1's VGPU9 → DXVK D3D9 path
+(Heaven 46.7 vs 21.5, Valley 36.7 vs 24.7; the WDDM 1.1 numbers are single
+runs). A side
+effect: vmvga's D3D9-specific fixes (0001–0007) and its frame inspector /
+`VMVGA_FPS` (which hook `SURFACE_STRETCHBLT`) aren't used there. In WDDM
+1.1 mode neither hook fired either (9.17 doesn't present via StretchBlt).
+
+**Shim.** Both engines create their 2048×2048 shadow maps with the FOURCC
+`NULL` render target when the shim offers it (shim log), and use L8 /
+X8R8G8B8 / A4R4G4B4 volume textures (not DXT, so the shim's volume
+formats aren't needed). With warm caches the shim changes little:
+Heaven −7%, Valley +5% (within the spread after a reboot), and no visible
+difference. It isn't needed for these two; keep it for games that need
+`NULL` or DXT volume textures to work at all (Halo Online).
+
+![Heaven, same scene: D3D11 (left), D3D9 (right)](win11-heaven-dx11-vs-dx9.jpg)
+
+**Open: no sky in D3D9.** In D3D9 Heaven draws no sky dome (flat
+grey-white background where D3D11 has blue sky, clouds and smoke; the
+windmill and distant islands are still drawn), and some Valley scenes with
+a lot of sky or haze come out washed out. It looks the same with and
+without the shim, and in WDDM 1.3 (D3D9 → DX commands → DXVK D3D11) and
+WDDM 1.1 (VGPU9 → DXVK D3D9): two independent host paths. So it is
+upstream of vmvga's backends: VMware's D3D9 UMD (common to both) or
+Unigine's D3D9 renderer itself. Not settled: a software reference failed
+(with the VMware adapter disabled, D3D9 on Microsoft's Basic Render Driver
+refuses Unigine's mode, "required multisample is not supported", and D3D11
+on WARP runs out of memory in the 32-bit process). Next steps: run Heaven
+D3D9 on a real GPU (or under Wine + DXVK on the host) for a reference
+image; hook vmvga's frame inspector on GB screen-target updates so a 9.17
+frame can be dumped and the sky draw found.
+
 ## How to set it up
 
 `scripts/win11-vm.sh` runs QEMU directly (no libvirt), with UEFI, a swtpm
 TPM, no NIC, headless; `scripts/qmp.py` takes screenshots and types.
 VM files go to `VM_DIR` (default `./vm/win11`, git-ignored).
+`VM_NET=user` adds an e1000e card on QEMU's user-mode network (slirp: NAT,
+outgoing connections only, no host ports forwarded; the guest can still
+reach services listening on the host via 10.0.2.2). `VM_DISPLAY=gtk` opens
+a window instead of running headless. Mesa's and DXVK's shader caches go to
+`VM_DIR/cache` (`VM_CACHE_DIR`), never to `~/.cache`.
 
 ```sh
 scripts/build.sh
@@ -180,6 +268,48 @@ Notes:
 Not possible on this stack, whatever we do: **D3D12** (VMware's driver has
 no D3D12 UMD), **guest OpenGL/Vulkan** (vmvga ignores VMware's GL path), and
 games with **kernel anti-cheat** that refuses VMs.
+
+## Owner checklist: testing your own games
+
+For the owner, on their own accounts. Nothing here hides the VM: it shows
+up as QEMU/KVM with a VMware SVGA adapter, and that's how it should be tested.
+
+1. **Snapshot first** (VM off): `build/prefix/bin/qemu-img snapshot -c before-games VM_DIR/disk.qcow2`.
+   Undo with `-a before-games`.
+2. **Disk space.** The disk is 80 GB (~28 GB used). GTA V needs ~120 GB more.
+   With the VM off: `build/prefix/bin/qemu-img resize VM_DIR/disk.qcow2 +150G`,
+   then in Windows *Disk Management* → right-click C: → *Extend Volume*
+   (C: is the last partition, so it extends directly).
+3. **Start with network and a window:**
+   `WIN11_D3D11=1 VM_NET=user VM_DISPLAY=gtk VM_DIR=... scripts/win11-vm.sh start`
+   (`WIN11_D3D11=1` gives D3D11 feature level 11_0; without it games see 9_3 only).
+   Log in as `svga`/`svga`; Windows is unactivated (watermark, no other limit
+   for this).
+4. **Check the GPU:** `dxdiag` → Display: *VMware SVGA 3D*, Feature Levels
+   should list 11_0. If it says 9_3, run `guest/win11/enable-d3d11.ps1` once
+   as administrator.
+5. **Install Steam / Rockstar Games Launcher / EA app** from their official
+   sites and log in yourself.
+6. **GTA V:** use **GTA V Legacy** (D3D11). *GTA V Enhanced* needs D3D12,
+   which VMware's driver doesn't have. Story mode first (no anti-cheat
+   session), then GTA Online.
+   - GTA Online uses **BattlEye**. If it refuses the VM, write down the
+     **exact message and any error code** word for word and take a
+     screenshot (`scripts/qmp.py shot` or the gtk window), plus where it
+     appeared (launcher, BattlEye window, in game). A refusal is the answer:
+     don't try to get around it (that's anti-cheat evasion and can get the
+     Rockstar account banned).
+7. **Other games:** prefer D3D9–D3D11 titles without kernel anti-cheat
+   (see `DUMP/VM-ANTICHEAT-GAMES.md` in the workspace). Battlefield 6 is known
+   to refuse VMs (Javelin error 121).
+8. **What to report back** for each game: does it start, which API (in-game
+   setting or the game's log), fps (in-game counter or Steam overlay),
+   visual errors (screenshots), crashes (Windows *Event Viewer* →
+   *Application*), and the QEMU terminal output: lines starting with
+   `VMVGA: guest uses overridden format` mean the game uses one of the six
+   formats `WIN11_D3D11=1` only pretends to support (patch 0015).
+9. Shut Windows down normally (Start → Shut down) before closing anything;
+   don't use sleep (QEMU crashes on resume with vmvga).
 
 ## Product view (gaming-VM app for people leaving Windows)
 

@@ -21,6 +21,7 @@ qemu-vmvga v1.03.
 | 0012 | Windows 10/11 driver 9.17 stays on its D3D9-only path | it reads its feature switches as guestinfo keys over GuestRPC, which vmport never had; `VMVGA_GUESTINFO="key=value;..."` lets the host set them. Not enough yet for D3D10/11 (docs/windows11.md) |
 | 0013 | (opt-in) the 9.17 miniport only offers the D3D10/11 DDI with CAP2 `VIDEO_BLT` | `VMVGA_CAP2_EXTRA` ORs extra CAP2 bits in; off by default because vmvga doesn't implement the video commands (docs/windows11.md) |
 | 0014 | (opt-in) Windows 10/11 D3D11 stuck at 10level9: VMware's D3D10/11 UMD offers no feature level ≥ 10_0 | six DXFMT devcaps (R32G32B32_*, R8G8_B8G8, G8R8_G8B8) below VMware's values because DXVK doesn't confirm them; `VMVGA_DEVCAP_OVERRIDE` reports chosen values. Claims support the host lacks (docs/windows11.md) |
+| 0015 | (diagnostic, active only with 0014's overrides) no way to tell whether a guest program really uses one of the formats 0014 only pretends to support | the first surface defined in each overridden format (and the first 3D one) is reported on stderr: `VMVGA: guest uses overridden format N (devcap M) ...`. Unigine Heaven 4.0 and Valley 1.0 (D3D11, and D3D9 through the DX path) trigger none (docs/windows11.md, "Real workloads") |
 
 How 0005–0007 were found, as an example of the method: dump every render
 target of a frame → G-buffer correct → snapshot after each later pass →
@@ -35,6 +36,15 @@ empty → log volume uploads → the upload was rejected, and why.
   0012–0014 settings (`WIN11_D3D11=1`), which claim VIDEO_BLT and six formats
   vmvga/DXVK don't really support; WDDM 2.0 mode still fails with Code 43.
   See docs/windows11.md.
+- Windows 11, Unigine Heaven/Valley in **D3D9**: no sky dome (flat grey-white
+  background, distant scenes washed out) where D3D11 draws sky and clouds.
+  Same with and without the shim, in WDDM 1.3 (DX command path → DXVK D3D11)
+  and WDDM 1.1 (VGPU9 → DXVK D3D9), so it's upstream of vmvga's backends
+  (VMware's D3D9 UMD or Unigine's D3D9 renderer); not yet confirmed which.
+  See docs/windows11.md.
+- `VMVGA_FPS` and the frame inspector trigger only on `SURFACE_STRETCHBLT`
+  presents (Windows 7 / driver 7.14); with driver 9.17 on Windows 11 neither
+  fires, in either WDDM mode.
 - VMware driver 8.17: Halo Online crashes before its title screen.
 - A DWM composition glitch: a dialog showed a magnified icon instead of its
   contents.

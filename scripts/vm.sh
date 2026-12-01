@@ -15,6 +15,7 @@
 #                 (handy for moving files in and out; read it with 7z)
 #   VM_RAM_GIB    guest RAM (default 8)
 #   BUILD_DIR     where scripts/build.sh put QEMU (default ./build)
+#   VM_CACHE_DIR  Mesa/DXVK shader caches (default BUILD_DIR/cache; never ~/.cache)
 #   VMVGA_SURFACE_MB  host-side surface budget (default 2048)
 #   VMVGA_DEBUG   vmvga debug=on|off (default off)
 #   DXVK_CONFIG, VMVGA_DUMP_*, VMVGA_LOG_VOLUME, VMVGA_FPS,
@@ -47,7 +48,7 @@ define() {
       <source file='$(realpath "$VM_XFER")'/><target dev='sdc' bus='usb'/>
     </disk>"
 	fi
-	mkdir -p "$BUILD_DIR"
+	mkdir -p "$BUILD_DIR" "${VM_CACHE_DIR:-$BUILD_DIR/cache}/mesa"
 	cat >"$BUILD_DIR/$NAME.xml" <<XML
 <domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>$NAME</name>
@@ -95,6 +96,9 @@ define() {
     <qemu:arg value='-device'/>
     <qemu:arg value='vmvga,3d=on,vgpu=$vgpu,vgamem_mb=128,surface_mb=${VMVGA_SURFACE_MB:-2048},debug=${VMVGA_DEBUG:-off},bus=pcie.0,addr=0x10'/>
     <qemu:env name='LD_LIBRARY_PATH' value='$PREFIX/lib'/>
+    <qemu:env name='XDG_CACHE_HOME' value='${VM_CACHE_DIR:-$BUILD_DIR/cache}'/>
+    <qemu:env name='MESA_SHADER_CACHE_DIR' value='${VM_CACHE_DIR:-$BUILD_DIR/cache}/mesa'/>
+    <qemu:env name='DXVK_STATE_CACHE_PATH' value='${VM_CACHE_DIR:-$BUILD_DIR/cache}'/>
     <qemu:env name='DXVK_CONFIG' value='${DXVK_CONFIG:-}'/>
     <qemu:env name='VMVGA_DUMP_DIR' value='${VMVGA_DUMP_DIR:-$BUILD_DIR/framedump}'/>
     <qemu:env name='VMVGA_DUMP_TEXTURES' value='${VMVGA_DUMP_TEXTURES:-0}'/>

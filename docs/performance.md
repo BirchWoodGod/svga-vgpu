@@ -32,3 +32,26 @@ serialization: the guest waits for vmvga and vmvga waits for the guest
   next frame instead of waiting for it.
 - Keep buffers instead of re-creating them.
 - Let command-buffer processing overlap with the guest (more in flight).
+
+## Windows 11 (driver 9.17.11, 2026-11-30)
+
+Unigine Heaven 4.0 / Valley 1.0 benchmark mode, 1024×768 windowed, medium,
+same host, `WIN11_D3D11=1` (WDDM 1.3), second (warm-cache) run. Details and
+caveats: windows11.md, "Real workloads".
+
+| Workload | API | Frames/s |
+|---|---|---|
+| Heaven | D3D11 FL 11_0 | 42.5 |
+| Heaven | D3D9 (→ DX commands → DXVK D3D11) | 46.7 (with shim 43.5) |
+| Valley | D3D11 | 28.7 |
+| Valley | D3D9 | 36.7 (with shim 38.5) |
+| Heaven, high + tessellation | D3D11 | 22.1 (cold run) |
+
+Against Halo Online on Windows 7 (45–52 fps, ~830 draws/frame, D3D9 via
+VGPU9): Heaven at medium settings lands in the same range, Valley (much
+denser foliage) lower. Different engines and scenes, so this only says the
+Windows 11 path is in the same class, not which is faster. Host load looks
+the same as on Windows 7: GPU ~21% busy, QEMU main thread ~36%, vCPUs ~19%,
+nothing saturated, so serialization is still the limit. In D3D9, the
+WDDM 1.3 path (DX commands) is 1.5–2.2× faster than the WDDM 1.1 VGPU9
+path on the same driver.
