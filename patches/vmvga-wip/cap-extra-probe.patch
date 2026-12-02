@@ -1,0 +1,31 @@
+WIP probe, not applied by build.sh: VMVGA_CAP_EXTRA ORs extra SVGA_CAP bits
+into SVGA_REG_CAPABILITIES (e.g. 0x20000000 = SVGA_CAP_HP_CMD_QUEUE) for
+black-box tests of VMware's 9.17 miniport. With HP_CMD_QUEUE the driver
+turns its HP queue on and submits on command-buffer context 1, which vmvga
+doesn't implement (SVGA_CB_CONTEXT_MAX = 1): the buffer fails and Windows
+hangs at boot. See docs/windows11.md, "WDDM 2.0 Code 43".
+
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+index eb8c3ee..4c38983 100644
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -8557,6 +8557,19 @@ static uint32_t vmsvga_get_capabilities(struct vmsvga_state_s *s)
+     } else {
+         caps &= ~SVGA_CAP_CAP2_REGISTER;
+     }
++    {   /* PROBE: extra SVGA_CAP bits from the environment */
++        static int parsed;
++        static uint32_t extra;
++        if (!parsed) {
++            const char *env = getenv("VMVGA_CAP_EXTRA");
++            parsed = 1;
++            extra = env ? (uint32_t)strtoul(env, NULL, 0) : 0;
++            if (extra) {
++                fprintf(stderr, "VMVGA: probe CAP bits 0x%x\n", extra);
++            }
++        }
++        caps |= extra;
++    }
+ 
+     return caps;
+ }

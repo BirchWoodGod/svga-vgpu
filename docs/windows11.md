@@ -90,6 +90,38 @@ only goes up to WDDM 1.2), the UMD config keys `enableDX11DDI`,
 `enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI`
 (no effect on the outcome).
 
+### WDDM 2.0 Code 43 (2026-12-02, paused, work in progress)
+
+**Root cause (found):** dxgkrnl refuses the adapter, not the device.
+Microsoft-Windows-DxgKrnl-Admin event 549: *Adapter start failed ... status
+STATUS_INVALID_PARAMETER, reason StartAdapter_AddAdapterFailed*. A DxgKrnl
+ETW trace across `pnputil /restart-device` (`guest/win11/wddm2-diag-job.ps1`)
+says why: **"Driver reports WDDM version 2.0 or higher but does not support
+FlipOnVSyncMmIo cap. The caps value is 0x34"**, then *Failed to create
+ADAPTER_RENDER*. 0x34 = FlipInterval | FlipIndependent | DdiPresentForIFlip
+(`DXGK_FLIPCAPS`); bit 0x2 FlipOnVSyncMmIo is missing. The miniport's own
+start succeeds, and vmvga sees no bad command (OTables, MOBs and GART are set
+up, then torn down after dxgkrnl's refusal). Microsoft's docs don't list this
+as a WDDM 2.0 requirement; this Windows build (26300) enforces it.
+
+**What changes the flip caps (black-box, guestinfo and device caps only):**
+
+| Input | Flip caps |
+|---|---|
+| default (VIDEO_BLT via 0013) | 0x34 |
+| `svga.wddm.enableDWMVSync=TRUE` (log: "VSync Flip for DWM is on") | 0x34 |
+| `vsyncThread=TRUE; flipImmediateOnHSync=TRUE; ipiLegacySync=TRUE` | 0x74 (adds FlipImmediateOnHSync, so caps are config-derived) |
+| every CAP2 bit (`VMVGA_CAP2_EXTRA=0x1ffff`; log: "Frame Type is on") | 0x34 |
+| SVGA_CAP_HP_CMD_QUEUE (`patches/vmvga-wip/cap-extra-probe.patch`, `VMVGA_CAP_EXTRA=0x20000000`) + `enableHPQueue=TRUE` | not measured: the driver turns its HP queue on, submits on command-buffer **context 1**, vmvga fails it (it only has context 0) and Windows hangs at boot |
+
+**Next step:** implement the high-priority command queue in vmvga
+(`SVGA_CB_CONTEXT_1`, `SVGA_CB_CONTEXT_MAX` = 2: a second command-buffer
+queue processed ahead of context 0, as in VMware's protocol and Linux
+vmwgfx), then rerun the HP-queue probe. If the flip caps then include
+0x2, finish it as patch 0017. If they don't, no remaining device input is
+known to set FlipOnVSyncMmIo, and WDDM 2.0 isn't reachable from our layer
+on this Windows build (WDDM 1.3 stays the working mode).
+
 ## The shim on Windows 10/11 (works, 2026-11-30)
 
 `guest/umd-shim` now builds `w7xum9.dll` (32-bit) and `w7xum9x64.dll`
