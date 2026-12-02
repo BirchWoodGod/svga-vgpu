@@ -52,3 +52,19 @@ tools/profile-report.py build/prof
 Samples the instruction pointer (and the top-of-stack word, which names the
 caller of leaf routines like `memcpy`) every 0.5 ms of the main thread's CPU
 time, then symbolizes with `llvm-symbolizer`.
+
+## Guest-side D3D9 frame trace (Windows 10/11, driver 9.17)
+
+The frame inspector above doesn't fire with driver 9.17. On that driver,
+`guest/d3dtest/d3d9trace.c` (built as `out/d3d9trace32.dll`) does the same
+from inside the guest: copy it next to a 32-bit program as `d3d9.dll`, set
+`D3D9TRACE_MS` (default 45000, the frame presented that long after
+`CreateDevice` is traced) and it writes `d3d9trace.txt` into the working
+directory: every draw with its shader hashes, render target / depth formats,
+viewport, the main render states, bound textures and sampler states, shader
+constants, the shader bytecode (hex; `tools/d3d9-disasm.py` reads it after
+conversion to binary), and after each draw/clear a few pixels of render
+target 0 read back. Running the same program under Wine on the host with the
+same proxy gives a reference frame to compare with. `D3D9TRACE_PS_PATCH=<hash>:<file>`
+(and `_VS_`) swaps one shader for D3DX-assembled source. Remove the DLL
+afterwards: it slows every draw. This found patch 0016 (docs/windows11.md).

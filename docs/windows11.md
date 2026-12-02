@@ -10,7 +10,7 @@ open.
 ## Results (2026-11-30)
 
 Windows 11 Pro build 26300 (`Win11_x64_en-us_26300.iso`), RX 7900
-host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014, `vgpu=11`.
+host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014 (0016 since 2026-12-02), `vgpu=11`.
 
 | Test | Result |
 |---|---|
@@ -22,7 +22,7 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014, `vgpu=11`.
 | D3D9 formats the shim adds | Still missing in 9.17: FOURCC `NULL` render target, DXT1/DXT5 **volume** textures. Present: INTZ, DF16, DF24, ATI1, ATI2, FP16/FP32 targets. The ported shim adds them (below). |
 | D3D11, default settings | Only feature level 9_3 (dxdiag: DDI 9Ex, WDDM 1.1, FL 9_3/9_2/9_1). |
 | D3D11 with `WIN11_D3D11=1` (patches 0012–0014, opt-in) | **Feature level 11_0 on "VMware SVGA 3D"**: dxdiag *WDDM 1.3, DDI 11.2, feature levels 11_0, 10_1, 10_0, 9_3, 9_2, 9_1*; `d3d11test` compiles SM 4.0 shaders, draws, reads back the right pixels. D3D9 still works in that mode. Details below. |
-| Real workloads: Unigine Heaven 4.0, Valley 1.0 (D3D11 and D3D9, `WIN11_D3D11=1`) | **Run, no crashes.** D3D11 correct incl. tessellation: Heaven 42.5 fps, Valley 28.7 (1024×768 medium). D3D9 46.7 / 36.7 but no sky dome (open, not vmvga's). See "Real workloads" below. |
+| Real workloads: Unigine Heaven 4.0, Valley 1.0 (D3D11 and D3D9, `WIN11_D3D11=1`) | **Run, no crashes.** D3D11 correct incl. tessellation: Heaven 42.5 fps, Valley 28.7 (1024×768 medium). D3D9 46.7 / 36.7; its missing sky was a vmvga clear bug, fixed by patch 0016. See "Real workloads" below. |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
 ![D3D11 test on Windows 11](win11-d3d11test.jpg)
@@ -160,7 +160,7 @@ vmvga + 0001–0015, `WIN11_D3D11=1` unless noted.
 |---|---|---|---|---|---|
 | Heaven, medium | D3D11 (FL 11_0) | WDDM 1.3 | – | **42.5** (1st run 37.3) | correct (sky, fog, DoF, shadows) |
 | Heaven, high + tessellation normal | D3D11 | WDDM 1.3 | – | 22.1 (cold, single run) | correct, tessellation works |
-| Heaven, medium | D3D9 | WDDM 1.3 | no | **46.7** (45.9) | no sky dome (see below) |
+| Heaven, medium | D3D9 | WDDM 1.3 | no | **46.7** (45.9) | no sky dome (see below); fixed by patch 0016 (2026-12-02) |
 | Heaven, medium | D3D9 | WDDM 1.3 | yes | **43.5** (40.6) | same |
 | Valley, medium | D3D11 | WDDM 1.3 | – | **28.7** (27.2) | correct (sky, clouds, rain, sunset) |
 | Valley, medium | D3D9 | WDDM 1.3 | no | **36.7** (35.6) | distant/sky scenes washed out |
@@ -207,20 +207,63 @@ difference. It isn't needed for these two; keep it for games that need
 
 ![Heaven, same scene: D3D11 (left), D3D9 (right)](win11-heaven-dx11-vs-dx9.jpg)
 
-**Open: no sky in D3D9.** In D3D9 Heaven draws no sky dome (flat
-grey-white background where D3D11 has blue sky, clouds and smoke; the
-windmill and distant islands are still drawn), and some Valley scenes with
-a lot of sky or haze come out washed out. It looks the same with and
-without the shim, and in WDDM 1.3 (D3D9 → DX commands → DXVK D3D11) and
-WDDM 1.1 (VGPU9 → DXVK D3D9): two independent host paths. So it is
-upstream of vmvga's backends: VMware's D3D9 UMD (common to both) or
-Unigine's D3D9 renderer itself. Not settled: a software reference failed
-(with the VMware adapter disabled, D3D9 on Microsoft's Basic Render Driver
-refuses Unigine's mode, "required multisample is not supported", and D3D11
-on WARP runs out of memory in the 32-bit process). Next steps: run Heaven
-D3D9 on a real GPU (or under Wine + DXVK on the host) for a reference
-image; hook vmvga's frame inspector on GB screen-target updates so a 9.17
-frame can be dumped and the sky draw found.
+**Fixed (2026-12-02, patch 0016): no sky in D3D9.** In D3D9 Heaven drew no
+sky (flat grey-white background where D3D11 has blue sky, clouds and smoke)
+and Valley's sky/haze scenes came out washed out, in both driver modes and
+with or without the shim.
+
+![Heaven D3D9, same frame: before (left) and after patch 0016](win11-heaven-dx9-sky-before-after.jpg)
+
+*Root cause:* a D3D9 `Clear` of a float or 64/128-bit render target did
+nothing. VMware's 9.17 D3D9 driver sends clears as `SVGA_3D_CMD_CLEAR` (in
+WDDM 1.3 too, next to the DX commands). vmvga's clear first mirrors the
+clear into its CPU shadow of the target and only then clears the DXVK
+surface; the colour packer for the shadow only handled normalized formats
+of up to 4 bytes per pixel, so for A16B16G16R16F, A32B32G32R32F, R16F,
+G16R16F, R32F and A16B16G16R16 the shadow step failed and the whole clear
+was dropped (debug trace: `D3D9-CLEAR result cid=0 accel=2 wrote=0`).
+Heaven renders into an A16B16G16R16F HDR buffer that it clears to the sky
+colour every frame; the sky pixels are never drawn over except by the
+scattering passes (multiply by extinction, add in-scattering) and the cloud
+layer. Without the clear each sky pixel kept the previous frame's value and
+the passes accumulated it towards a flat bright grey. Patch 0016 packs D3D9
+clear colours into up to 16 bytes per pixel (normalized channels of any
+width, 16/32-bit float channels), so the shadow and the native clear both
+run. WDDM 1.1 (VGPU9) goes through the same handler; only WDDM 1.3 was
+re-tested, and only with Heaven (Valley, which showed washed-out sky/haze
+scenes, likely has the same cause but wasn't re-run).
+
+*How it was found* (tools in `guest/d3dtest`, all diagnostic):
+1. A host reference: Heaven D3D9 under Wine (wined3d on llvmpipe, Xvfb)
+   draws the sky, also with the VMware vendor/device ID spoofed, so neither
+   Unigine's D3D9 renderer nor its GPU detection is at fault.
+2. Bisecting Heaven's D3D9 config switches (scattering, sRGB, RGB10A2, HDR,
+   Fetch4, hardware shadows, D32F, instancing, volumetrics, vertex floats,
+   environment) in the guest: none restored the sky.
+3. Small D3D9 tests in the VM, all passing: `skytest` (geometry exactly on
+   the far plane, z = w, as Unigine's sky dome), `fmttest` (L8, A8L8, A8, L16,
+   A4R4G4B4, X8R8G8B8, A8R8G8B8 2D and volume textures sampled, RGB and
+   alpha), `mathtest` (D3D9 shader math rules: 0·∞ = 0 in mul/mad/dp3,
+   rsq/log of |x|, exp; assembled at run time with Unigine's d3dx9_42.dll).
+4. `d3d9trace32.dll`, a D3D9 proxy placed next to Heaven.exe as d3d9.dll
+   (removed again afterwards): one frame of draws with shaders, states,
+   textures and constants, and after every draw a few pixels of the render
+   target read back. Comparing a sky pixel through the frame in the VM and
+   under Wine showed the HDR buffer's `Clear` to the sky colour having no
+   effect in the VM.
+5. `cleartest` reproduced it for six formats; vmvga's debug trace
+   (`VMVGA_DEBUG=on`) showed the failing legacy clear.
+
+`cleartest` before 0016: A8R8G8B8 / X8R8G8B8 OK, the six others keep their
+old contents; after: all eight OK (32- and 64-bit).
+
+*Speed:* the fix adds one CPU fill of the HDR buffer (about 6 MB) and the
+native clear per frame, nothing measurable. The host was busy with other
+work during the 2026-12-02 runs (load average 7–32), so the numbers only
+compare runs made close together: Heaven D3D9 benchmark, 1024×768 medium,
+`WIN11_D3D11=1`: without 0016 36.4 / 35.8 fps (load ~8–15), with 0016
+39.3 / 32.2 (load ~20–28) and 21.1 / 20.8 (load ~31). The 46.7 fps in the
+table above was measured on an idle host; re-measure there.
 
 ## How to set it up
 
