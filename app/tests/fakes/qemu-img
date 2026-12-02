@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fake qemu-img: 'create ... FILE SIZE' / 'create ... -b BASE FILE' / 'convert ... SRC DST' -> touch the output.
+[ -n "$FAKE_QEMU_LOG" ] && echo "{\"qemu_img\": \"$*\"}" >>"$FAKE_QEMU_LOG"
+case $1 in
+create) for a; do last2=$last1; last1=$a; done
+	case $last1 in *G) : >"$last2" ;; *) : >"$last1" ;; esac ;;
+convert) for a; do last=$a; done; : >"$last" ;;
+esac

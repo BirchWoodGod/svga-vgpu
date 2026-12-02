@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the CLI from a source checkout: app/svga-vm doctor
+here=$(cd "$(dirname "$0")" && pwd)
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m svgavm "$@"

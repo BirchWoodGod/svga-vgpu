@@ -48,6 +48,7 @@ More in [docs/how-it-works.md](docs/how-it-works.md).
 | `scripts/vm-input.sh` | keyboard/mouse/screenshot automation for a libvirt VM |
 | `scripts/halo-test.sh` | an automated Halo Online test run (login, launch, match, screenshots) |
 | `scripts/win11-vm.sh`, `scripts/qmp.py` | a Windows 11 VM (UEFI, swtpm, unattended install, driver extraction, test jobs) and a QMP helper for screenshots and keys |
+| `app/` | the gaming-VM app (v0): `svga-vm` CLI + GTK4/libadwaita UI over the same backend; design in [docs/app.md](docs/app.md) |
 | `guest/win11/` | `autounattend.xml`, first-logon setup and the in-guest test runner |
 | `guest/d3dtest/` | tiny D3D9/D3D11 smoke tests for the guest (clang + lld, no Windows SDK) |
 | `guest/umd-shim/` | our D3D9 user-mode driver shim for the guest: adds vendor formats games need (FOURCC `NULL`, DXT/ATI volume textures) in front of VMware's UMD |

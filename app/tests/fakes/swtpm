@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake swtpm --daemon: record the call and exit.
+[ -n "$FAKE_QEMU_LOG" ] && echo "{\"swtpm\": \"$*\"}" >>"$FAKE_QEMU_LOG"
+# (no pid file: the code under test must cope with a missing one)

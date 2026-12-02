@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the GTK4/libadwaita app from a source checkout (needs python3-gobject, GTK 4, libadwaita 1.4+).
+here=$(cd "$(dirname "$0")" && pwd)
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m svgavm.gui "$@"

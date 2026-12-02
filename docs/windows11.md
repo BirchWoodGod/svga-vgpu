@@ -321,7 +321,7 @@ up as QEMU/KVM with a VMware SVGA adapter, and that's how it should be tested.
 | DXVK-native | zlib | Yes (keep the licence text). |
 | swtpm, OVMF | BSD / BSD-2-Clause-Patent | Use the distro's, or bundle in an AppImage/Flatpak. |
 | Our shim, scripts, UI | MIT | Yes. |
-| VMware SVGA driver (VMware Tools) | VMware EULA | **No.** The EULA only lets you pass Tools on "when installed in a Guest Operating System" in a VM and calls a Guest OS one "run using the Software" (VMware's products). The app can download the Tools ISO from packages.vmware.com on the user's machine with the user's consent, after showing the EULA. Using it on a non-VMware hypervisor at all is a grey area the owner should get a legal opinion on before a public release. |
+| VMware SVGA driver (VMware Tools) | VMware EULA / Broadcom SPD | **No.** Broadcom's current terms (Desktop Hypervisor Pro SPD Feb 2026, VVF SPD May 2026) allow passing Tools on only "when installed in a Guest Operating System within a Virtual Machine" and say "Customer may not use VMware Tools with any other hypervisor". So the app neither ships nor downloads it; the user may point it at a Tools ISO they have, after a notice. Details and consequences: [app.md](app.md#the-vmware-svga-driver-cant-ship-it-and-probably-cant-be-used-this-way). |
 | Windows ISO + licence | Microsoft | **No.** User downloads it (Microsoft refuses scripted downloads) and supplies their own key; the app checks the hash. |
 
 **Root steps.** On this host `/dev/kvm` is `0666` (systemd's default);
