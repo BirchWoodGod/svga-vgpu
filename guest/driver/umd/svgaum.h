@@ -43,6 +43,13 @@ typedef struct _SVU_DEVICE {
     UINT NextViewId, NextShaderId;      /* unused (ids come from Ids[]) */
     /* object ids per DX cotable (svu_id_alloc in dx.c): one bit per id */
     UINT32 Ids[SVU_ID_TYPES][SVU_ID_MAX / 32];
+    /* constant buffer upload ring (dx.c): UpdateSubresourceUP on a constant
+       buffer writes a fresh slice here instead of waiting for the GPU */
+    void *CbChunk[8];            /* SVU_RESOURCE, 128 KB each, used round robin */
+    UINT CbCur, CbRingOff;
+    BOOL CbRingFailed;
+    BOOL CbAdvance;              /* a submission happened: start a fresh chunk */
+    void *BoundCb[3][16];        /* SVU_RESOURCE bound per VS/PS/GS slot */
 } SVU_DEVICE;
 
 void svu_log(const char *fmt, ...);
@@ -51,4 +58,5 @@ int svu_is_size_slot(size_t slot);
 void svu_device_funcs(SVU_DEVICE *dev, D3D11DDI_DEVICEFUNCS *f);
 HRESULT svu_device_init(SVU_DEVICE *dev);
 void svu_flush(SVU_DEVICE *dev);
+void svu_device_fini(SVU_DEVICE *dev);
 void svu_dxgi_funcs(SVU_DEVICE *dev, DXGI1_1_DDI_BASE_FUNCTIONS *f);

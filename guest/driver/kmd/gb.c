@@ -15,9 +15,9 @@
 #define SVK_CB_SIZE  (288 * 1024)       /* header + commands per buffer */
 
 /* object table capacities (ids are below these) */
-#define SVK_MAX_MOBS      4096
-#define SVK_MAX_SURFACES  4096
-#define SVK_MAX_DXCONTEXTS 64
+#define SVK_MAX_MOBS      SVK_ID_MAX_MOBS
+#define SVK_MAX_SURFACES  SVK_ID_MAX_SURFACES
+#define SVK_MAX_DXCONTEXTS SVK_ID_MAX_DXCONTEXTS
 #define SVK_MAX_STS       1
 
 /* ------------------------------------------------------------------ */
@@ -43,6 +43,36 @@ void svk_free_contig(PVOID va)
 {
     if (va)
         MmFreeContiguousMemory(va);
+}
+
+/* ------------------------------------------------------------------ */
+/* Object ids: 1..max-1 (0 stays unused), recycled                     */
+/* ------------------------------------------------------------------ */
+
+ULONG svk_id_get(SVK_ADAPTER *a, ULONG *map, ULONG max)
+{
+    KIRQL irql = svk_lock(&a->IdLock);
+    ULONG id;
+    for (id = 1; id < max; id++) {
+        if ((map[id / 32] & (1u << (id % 32))) == 0) {
+            map[id / 32] |= 1u << (id % 32);
+            svk_unlock(&a->IdLock, irql);
+            return id;
+        }
+    }
+    svk_unlock(&a->IdLock, irql);
+    SVK_LOG_FEW(10, "ids: none left below %u\n", max);
+    return 0;
+}
+
+void svk_id_put(SVK_ADAPTER *a, ULONG *map, ULONG max, ULONG id)
+{
+    KIRQL irql;
+    if (id == 0 || id >= max)
+        return;
+    irql = svk_lock(&a->IdLock);
+    map[id / 32] &= ~(1u << (id % 32));
+    svk_unlock(&a->IdLock, irql);
 }
 
 /* ------------------------------------------------------------------ */
@@ -100,7 +130,7 @@ NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid,
         KeStallExecutionProcessor(1);
     }
     if (h->status != SVGA_CB_STATUS_COMPLETED && st == STATUS_SUCCESS) {
-        SVK_LOG("cb %llu: status %u error offset %u (cid %u)\n", h->id, h->status,
+        SVK_LOG("cb %llu: status %u error offset %u len %u (cid %u)\n", h->id, h->status, bytes,
                 h->errorOffset, cid);
         if (errOffset)
             *errOffset = h->errorOffset;
@@ -164,6 +194,10 @@ NTSTATUS svk_gb_init(SVK_ADAPTER *a)
         return STATUS_NOT_SUPPORTED;
     }
     KeInitializeSpinLock(&a->CbLock);
+    KeInitializeSpinLock(&a->IdLock);
+    RtlZeroMemory(a->SidMap, sizeof(a->SidMap));
+    RtlZeroMemory(a->MobMap, sizeof(a->MobMap));
+    RtlZeroMemory(a->CidMap, sizeof(a->CidMap));
     /* vmvga ignores command buffers (other than device-context ones) while the
        device is disabled; StartDevice runs before the first mode set. */
     svk_reg_write(a, SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);

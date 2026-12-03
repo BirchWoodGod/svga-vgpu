@@ -138,7 +138,7 @@ static SIZE_T APIENTRY calc_private_size(void)
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE hDevice)
 {
     svu_log("DestroyDevice %p\n", hDevice.pDrvPrivate);
-    svu_flush(hDevice.pDrvPrivate);
+    svu_device_fini(hDevice.pDrvPrivate);
 }
 
 static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *pArg)
@@ -150,6 +150,8 @@ static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CR
 
     svu_log("CreateDevice interface 0x%x version 0x%x flags 0x%x\n",
             pArg->Interface, pArg->Version, pArg->Flags);
+    if ((pArg->Interface >> 16) != 11)
+        return E_NOTIMPL;             /* D3D10.x device tables aren't implemented */
     ZeroMemory(dev, sizeof(*dev));
     dev->Adapter = hAdapter.pDrvPrivate;
     dev->hRTDevice = pArg->hRTDevice;
@@ -204,6 +206,13 @@ static HRESULT APIENTRY get_supported_versions(D3D10DDI_HADAPTER hAdapter, UINT3
         D3D10_0_DDI_SUPPORTED, D3D10_0_7_DDI_SUPPORTED,
         D3D10_1_DDI_SUPPORTED, D3D10_1_7_DDI_SUPPORTED,
         D3D11_0_DDI_SUPPORTED, D3D11_0_7_DDI_SUPPORTED,
+        /*
+         * Windows 8+ runtimes: DXGI's CheckInterfaceSupport(ID3D10Device[1])
+         * looks for these; without them Windows 11's DWM decides the adapter
+         * is feature level 9 only and asks for D3D9 levels (DXGI_ERROR_UNSUPPORTED).
+         * Devices are only made for the D3D11 interface (create_device).
+         */
+        D3D10_0_x_DDI_SUPPORTED, D3D10_1_x_DDI_SUPPORTED,
     };
     UINT32 i;
     (void)hAdapter;

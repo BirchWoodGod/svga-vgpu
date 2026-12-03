@@ -176,6 +176,11 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
     SVK_ADAPTER *a = MiniportDeviceContext;
     SVK_LOG("StopDevice\n");
     svk_log_backtrace("StopDevice");
+    if (a->VsyncInit) {
+        InterlockedExchange(&a->VsyncOn, 0);
+        KeCancelTimer(&a->VsyncTimer);
+        KeFlushQueuedDpcs();
+    }
     svk_hw_shutdown(a);
     svk_gb_shutdown(a);
     if (a->DmaBufs) {
@@ -338,13 +343,55 @@ void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT pree
     a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
+/*
+ * vmvga has no vertical blank interrupt, so a 60 Hz timer stands in for it
+ * while dxgkrnl has CRTC_VSYNC enabled: D3D presents with a sync interval
+ * and WaitForVBlank wait for these notifications (without them a game that
+ * paces itself on the display blocks forever).
+ */
+static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    SVK_ADAPTER *a = Context;
+    SVK_NOTIFY_CTX c;
+    BOOLEAN ret = FALSE;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (!a->VsyncOn || !a->Started)
+        return;
+    RtlZeroMemory(&c, sizeof(c));
+    c.Adapter = a;
+    c.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+    c.Data.CrtcVsync.VidPnTargetId = 0;
+    c.Data.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)a->PrimaryAddress;
+    a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, svk_notify_sync, &c, 0, &ret);
+    a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+}
+
+static void svk_vsync_enable(SVK_ADAPTER *a, BOOLEAN on)
+{
+    if (!a->VsyncInit) {
+        KeInitializeTimer(&a->VsyncTimer);
+        KeInitializeDpc(&a->VsyncDpc, svk_vsync_dpc, a);
+        a->VsyncInit = TRUE;
+    }
+    if (on && InterlockedExchange(&a->VsyncOn, 1) == 0) {
+        LARGE_INTEGER due;
+        due.QuadPart = -166667;                     /* 16.7 ms, relative */
+        KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
+    } else if (!on && InterlockedExchange(&a->VsyncOn, 0) == 1) {
+        KeCancelTimer(&a->VsyncTimer);
+    }
+}
+
 static NTSTATUS APIENTRY SvkControlInterrupt(const HANDLE hAdapter,
                                              const DXGK_INTERRUPT_TYPE InterruptType,
                                              BOOLEAN EnableInterrupt)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    SVK_LOG("ControlInterrupt type %d enable %u\n", (int)InterruptType, EnableInterrupt);
-    /* No vsync interrupt in milestone 1 (no flips are advertised). */
+    SVK_ADAPTER *a = hAdapter;
+    SVK_LOG_FEW(20, "ControlInterrupt type %d enable %u\n", (int)InterruptType, EnableInterrupt);
+    if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC)
+        svk_vsync_enable(a, EnableInterrupt);
     return STATUS_SUCCESS;
 }
 
@@ -488,8 +535,8 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
         pArg->pInfo->DmaBufferSize = SVK_DMA_BUFFER_SIZE;
         pArg->pInfo->DmaBufferSegmentSet = 0;
         pArg->pInfo->DmaBufferPrivateDataSize = 0;
-        pArg->pInfo->AllocationListSize = 64;
-        pArg->pInfo->PatchLocationListSize = 1024;
+        pArg->pInfo->AllocationListSize = 256;
+        pArg->pInfo->PatchLocationListSize = 4096;
     }
     SVK_LOG_FEW(40, "CreateDevice %p\n", d);
     return STATUS_SUCCESS;
@@ -528,8 +575,8 @@ static NTSTATUS APIENTRY SvkCreateContext(const HANDLE hDevice, DXGKARG_CREATECO
     pArg->ContextInfo.DmaBufferSize = SVK_DMA_BUFFER_SIZE;
     pArg->ContextInfo.DmaBufferSegmentSet = 0;
     pArg->ContextInfo.DmaBufferPrivateDataSize = 0;
-    pArg->ContextInfo.AllocationListSize = 64;
-    pArg->ContextInfo.PatchLocationListSize = 1024;
+    pArg->ContextInfo.AllocationListSize = 256;
+    pArg->ContextInfo.PatchLocationListSize = 4096;
     return STATUS_SUCCESS;
 }
 

@@ -83,6 +83,8 @@ for src in "$here"/umd/svgaum_all.c; do
     clang-cl "${ucflags[@]}" /Fo"$o" "$src"
     uobjs+=("$o")
 done
+llvm-rc /nologo /fo "$OUT/obj/svgaum.res" "$here/umd/svgaum.rc"
+uobjs+=("$OUT/obj/svgaum.res")
 umlib=$sdkx64/um/x64
 lld-link /nologo /dll /entry:DllMain /nodefaultlib /machine:x64 /subsystem:windows,6.01 \
     /release /opt:ref /opt:icf /debug /pdb:"$OUT/svgaum.pdb" /out:"$OUT/svgaum.dll" \

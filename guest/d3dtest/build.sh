@@ -56,6 +56,7 @@ build 64 cleartest64.exe cleartest.c d3d9
 build 64 skytest64.exe skytest.c d3d9
 build 64 d3d11test64.exe d3d11test.c d3d11
 build 64 gpuinfo64.exe gpuinfo.c d3d11 gdi32
+build 64 devflags64.exe devflags.c d3d11
 # umdprobe64.dll: logging pass-through for the D3D10/11 UMD slots
 clang --target=x86_64-pc-windows-msvc -O2 -std=c11 -Wall -Wno-unused-parameter -ffreestanding -fno-builtin -nostdlib \
 	-mno-stack-arg-probe -fuse-ld=lld -shared -Wl,/entry:DllMain -Wl,/export:OpenAdapter -Wl,/export:OpenAdapter10 \

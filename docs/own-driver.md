@@ -330,6 +330,37 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     `C:\svgadrv\logs` grants Everyone write. Win11 harness: `scripts/win11-vm.sh` gained
     `VM_GPU=std` (boot without vmvga, e.g. to swap driver files when DWM can't start).
 
+21. **Stale DMA-buffer mappings (bugcheck 0xD1):** Windows 11 frees and re-makes DMA buffers
+    often; the KMD's physical->virtual cache returned a dead mapping and `svk_execute` read it at
+    DISPATCH_LEVEL. A cached VA is now used only while `MmGetPhysicalAddress(va)` still matches,
+    and a full table replaces its oldest entry.
+22. **Object ids must be recycled:** sids, MOB ids and DX context ids were never reused; DWM's
+    churn (and Chupathingy's) pushed them past vmvga's object tables (4096; `GB-SURFACE
+    REJECT reason=OTABLE`/`RANGE`, MOB `otable-write`), after which nothing rendered (d3d11test
+    read back zeros). Now a bitmap per kind; a DX context frees its context/cotable/shader MOBs.
+23. **Shared resources must not be CpuVisible on Windows 11:** `AllocateCb` for
+    `D3D10_DDI_RESOURCE_MISC_SHARED` (DWM, shell: 768x576 BGRA, bind RT|SRV|UAV) returned
+    E_INVALIDARG after our CreateAllocation succeeded; without `CpuVisible` it works.
+24. **UMD file version:** DXGI reads the UMD's version resource; svgaum.dll now has one
+    (`umd/svgaum.rc`). With it a session-0 D3D11 device works too.
+25. **Windows 11 DWM still fails (open):** `CD3DDevice::GetAdapterInfo` (dwmcore) asks
+    `IDXGIAdapter::CheckInterfaceSupport` for ID3D10Device1, then ID3D10Device; both fail, so DWM
+    caps the adapter at feature level 9_3 and calls `D3D11CreateDevice` with 9_x levels only, which
+    needs the D3D9 DDI -> DXGI_ERROR_UNSUPPORTED -> `MilFailFastForHR` (crash id 0x889800b0 =
+    "non-AMD/NV/Intel/QCOM driver"). dxgi's check for ID3D10Device1 really creates a D3D10.1
+    device (d3d10_1.dll, FL 10_1) on our adapter; for ID3D10Device it needs
+    `GetUMDFileNameInfo(KMTUMDVERSION_DX10)`. Next: D3D10.1 device tables in the UMD (reuse the
+    D3D11 code) or a D3D9 UMD. Found with WER LocalDumps + public PDBs (dwmcore, dxgi, d3d11).
+    The UMD now lists the `D3D10_x` DDI versions but refuses non-D3D11 devices.
+26. **Performance (Chupathingy on Windows 7, a10):** ~1 frame/s. Each UpdateSubresourceUP and
+    Map flushed and waited for the GPU (about 500 waits a frame). Constant buffer updates now go
+    to a ring (8 allocations of 128 KB, a new one after each submission, slots rebound with an
+    offset) and NO_OVERWRITE maps skip the wait when VidMm allows it (it refuses IgnoreSync for
+    our VRAM segment and refuses to render a locked allocation). Submissions fell from ~500 to a
+    few per frame but frames still take ~1.1 s: the cost is elsewhere (vmvga per-draw work or
+    the KMD's synchronous command buffers), not profiled yet. The map still presents black
+    (even with HALO_GPU_DEBUG_FLAT=1) while the menu draws.
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,

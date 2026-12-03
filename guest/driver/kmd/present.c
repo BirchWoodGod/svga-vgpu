@@ -160,12 +160,14 @@ static void remember_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, PUCHAR va, ULONG siz
             a->DmaBufs[a->NumDmaBufs].Size = size;
             a->NumDmaBufs++;
         } else {
-            i = (ULONG)-1;
+            /* Windows 11 keeps making new DMA buffers: replace the oldest entry */
+            i = a->DmaNext++ % SVK_MAX_DMABUFS;
+            a->DmaBufs[i].Phys = phys;
+            a->DmaBufs[i].Va = va;
+            a->DmaBufs[i].Size = size;
         }
     }
     svk_unlock(&a->DmaLock, irql);
-    if (i == (ULONG)-1)
-        SVK_LOG_FIRST(5, "Patch: DMA buffer table full\n");
 }
 
 static PUCHAR find_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, ULONG *size)
@@ -182,6 +184,14 @@ static PUCHAR find_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, ULONG *size)
         }
     }
     svk_unlock(&a->DmaLock, irql);
+    /*
+     * The cache can be stale: dxgkrnl (Windows 11 often) frees DMA buffers and
+     * the same physical pages come back under another mapping. Trust a cached
+     * VA only while it still maps that physical address; reading a dead one at
+     * DISPATCH_LEVEL is bugcheck 0xD1.
+     */
+    if (va != NULL && (!MmIsAddressValid(va) || (ULONGLONG)MmGetPhysicalAddress(va).QuadPart != phys))
+        va = NULL;
     if (va == NULL) {
         /*
          * A buffer Patch never saw. DMA buffers live in nonpaged system
@@ -190,6 +200,8 @@ static PUCHAR find_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, ULONG *size)
         PHYSICAL_ADDRESS pa;
         pa.QuadPart = (LONGLONG)phys;
         va = MmGetVirtualForPhysical(pa);
+        if (va != NULL && !MmIsAddressValid(va))
+            va = NULL;
         if (va) {
             *size = SVK_DMA_BUFFER_SIZE;
             remember_dmabuf(a, phys, va, SVK_DMA_BUFFER_SIZE);

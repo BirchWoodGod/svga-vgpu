@@ -39,7 +39,11 @@ typedef struct _SVK_ALLOC_INFO {
     unsigned int SampleCount;
     unsigned long long SurfaceFlags; /* SVGA3dSurfaceAllFlags (bind flags...) */
     unsigned int Rgba;           /* pixel layout for blits: 1 = R8G8B8A8 (swap with BGRA) */
+    unsigned int Flags;          /* SVK_ALLOC_F_* */
 } SVK_ALLOC_INFO;
+
+#define SVK_ALLOC_F_SHARED  0x1  /* a shared resource (D3D10_DDI_RESOURCE_MISC_SHARED) */
+#define SVK_ALLOC_F_NOCPU   0x2  /* not CpuVisible (shared resources: Windows 11 wants that) */
 
 /* Escape: UMD log line {UINT magic; char text[]} -> KMD debug port */
 #define SVK_ESCAPE_LOG  0x53564c47 /* 'SVLG' */

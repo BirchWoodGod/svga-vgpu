@@ -152,6 +152,10 @@ typedef struct _SVK_CMD_BLT {
  * allocations did not move, so the mapping is remembered per buffer.
  */
 #define SVK_MAX_DMABUFS 256
+/* object table capacities (ids are below these) */
+#define SVK_ID_MAX_MOBS        4096
+#define SVK_ID_MAX_SURFACES    4096
+#define SVK_ID_MAX_DXCONTEXTS  64
 #define SVK_DMA_BUFFER_SIZE (256 * 1024)
 #define SVK_MAX_CMD_BYTES 4096
 
@@ -217,6 +221,7 @@ typedef struct _SVK_ADAPTER {
     volatile UINT LastSubmittedFence;
     volatile UINT LastCompletedFence;
     KSPIN_LOCK DmaLock;
+    ULONG DmaNext;               /* next slot to replace when the table is full */
     SVK_DMABUF *DmaBufs;         /* SVK_MAX_DMABUFS entries */
     ULONG NumDmaBufs;
     ULONG VsyncCount;
@@ -228,9 +233,16 @@ typedef struct _SVK_ADAPTER {
     PHYSICAL_ADDRESS CbPa;
     ULONGLONG CbSeq;
     PVOID OTable[8];             /* object tables by SVGAOTableType */
-    volatile LONG NextSid;
-    volatile LONG NextMobId;
-    volatile LONG NextCid;
+    /* object ids, recycled (Windows 11's DWM makes and frees thousands) */
+    KSPIN_LOCK IdLock;
+    ULONG SidMap[SVK_ID_MAX_SURFACES / 32];
+    ULONG MobMap[SVK_ID_MAX_MOBS / 32];
+    ULONG CidMap[SVK_ID_MAX_DXCONTEXTS / 32];
+    /* emulated vertical blank: a 60 Hz timer while dxgkrnl wants CRTC_VSYNC */
+    KTIMER VsyncTimer;
+    KDPC VsyncDpc;
+    BOOLEAN VsyncInit;
+    volatile LONG VsyncOn;
 } SVK_ADAPTER;
 
 #define SVK_DEVICE_MAGIC  0x44564b53   /* 'SKVD' */
@@ -254,7 +266,17 @@ typedef struct _SVK_CONTEXT {
     ULONG CoTableMob[12];
     PVOID CtxMob;                /* SVGADXContextMobFormat */
     ULONG CtxMobId;
+    struct _SVK_SHADER_MOB *ShaderMobs;  /* shader code MOBs, freed with the context */
 } SVK_CONTEXT;
+
+typedef struct _SVK_SHADER_MOB {
+    struct _SVK_SHADER_MOB *Next;
+    ULONG MobId;
+    PVOID Mem;
+} SVK_SHADER_MOB;
+
+ULONG svk_id_get(SVK_ADAPTER *a, ULONG *map, ULONG max);
+void svk_id_put(SVK_ADAPTER *a, ULONG *map, ULONG max, ULONG id);
 
 /* Segment ids (1-based in DXGK). */
 #define SVK_SEGMENT_VRAM 1

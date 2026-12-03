@@ -43,9 +43,14 @@ static NTSTATUS run(SVK_ADAPTER *a, SVK_CMDBUF *c, ULONG cid)
     return st;
 }
 
+static void free_mobid(SVK_ADAPTER *a, ULONG id)
+{
+    svk_id_put(a, a->MobMap, SVK_ID_MAX_MOBS, id);
+}
+
 static ULONG new_mobid(SVK_ADAPTER *a)
 {
-    return (ULONG)InterlockedIncrement(&a->NextMobId);   /* 0 stays unused */
+    return svk_id_get(a, a->MobMap, SVK_ID_MAX_MOBS);
 }
 
 /* DEFINE_GB_MOB64 over physically contiguous memory */
@@ -73,8 +78,14 @@ NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
 
     if (!a->GbReady)
         return STATUS_DEVICE_NOT_READY;
-    alloc->Sid = (ULONG)InterlockedIncrement(&a->NextSid);
+    alloc->Sid = svk_id_get(a, a->SidMap, SVK_ID_MAX_SURFACES);
     alloc->MobId = new_mobid(a);
+    if (alloc->Sid == 0 || alloc->MobId == 0) {
+        svk_id_put(a, a->SidMap, SVK_ID_MAX_SURFACES, alloc->Sid);
+        free_mobid(a, alloc->MobId);
+        alloc->Sid = alloc->MobId = 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     alloc->BoundAddress = 0;
     d = put(&c, SVGA_3D_CMD_DEFINE_GB_SURFACE_V2, sizeof(*d));
     d->sid = alloc->Sid;
@@ -88,9 +99,15 @@ NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
     d->size.depth = alloc->Info.Depth ? alloc->Info.Depth : 1;
     d->arraySize = alloc->Info.ArraySize > 1 ? alloc->Info.ArraySize : 0;
     st = run(a, &c, SVGA3D_INVALID_ID);
-    SVK_LOG_FEW(40, "dx: surface sid %u fmt %u %ux%u flags 0x%llx size 0x%x -> 0x%x\n", alloc->Sid,
-            alloc->Info.SvgaFormat, alloc->Info.Width, alloc->Info.Height,
-            alloc->Info.SurfaceFlags, alloc->Info.Size, st);
+    if (!NT_SUCCESS(st))
+        SVK_LOG_FEW(200, "dx: surface sid %u fmt %u %ux%ux%u mips %u array %u ms %u flags 0x%llx size 0x%x FAILED 0x%x\n",
+                    alloc->Sid, alloc->Info.SvgaFormat, alloc->Info.Width, alloc->Info.Height, alloc->Info.Depth,
+                    alloc->Info.MipLevels, alloc->Info.ArraySize, alloc->Info.SampleCount,
+                    alloc->Info.SurfaceFlags, alloc->Info.Size, st);
+    else
+        SVK_LOG_FEW(40, "dx: surface sid %u fmt %u %ux%u flags 0x%llx size 0x%x -> 0x%x\n", alloc->Sid,
+                alloc->Info.SvgaFormat, alloc->Info.Width, alloc->Info.Height,
+                alloc->Info.SurfaceFlags, alloc->Info.Size, st);
     return st;
 }
 
@@ -104,6 +121,10 @@ void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
     if (alloc->BoundAddress)
         ((SVGA3dCmdDestroyGBMob *)put(&c, SVGA_3D_CMD_DESTROY_GB_MOB, sizeof(SVGA3dCmdDestroyGBMob)))->mobid = alloc->MobId;
     run(a, &c, SVGA3D_INVALID_ID);
+    svk_id_put(a, a->SidMap, SVK_ID_MAX_SURFACES, alloc->Sid);
+    free_mobid(a, alloc->MobId);
+    alloc->Sid = alloc->MobId = 0;
+    alloc->BoundAddress = 0;
 }
 
 /* Make sure the surface's MOB covers its current VRAM range. */
@@ -133,13 +154,14 @@ NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *ctx)
     UCHAR buf[1024];
     SVK_CMDBUF c = { buf, 0, sizeof(buf) };
     PHYSICAL_ADDRESS pa;
-    ULONG i, cid = (ULONG)InterlockedIncrement(&a->NextCid);
+    ULONG i, cid = svk_id_get(a, a->CidMap, SVK_ID_MAX_DXCONTEXTS);
     NTSTATUS st;
     SVGA3dCmdDXBindContext *bc;
 
     SVK_LOG_FEW(40, "dx: create context (cid %u)\n", cid);
-    if (cid >= 64)
+    if (cid == 0)
         return STATUS_INSUFFICIENT_RESOURCES;
+    ctx->ShaderMobs = NULL;
     ((SVGA3dCmdDXDefineContext *)put(&c, SVGA_3D_CMD_DX_DEFINE_CONTEXT, sizeof(SVGA3dCmdDXDefineContext)))->cid = cid;
 
     ctx->CtxMob = svk_alloc_contig(ROUND_TO_PAGES(sizeof(SVGADXContextMobFormat)), &pa);
@@ -170,9 +192,11 @@ NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *ctx)
         t->validSizeInBytes = 0;
     }
     st = run(a, &c, SVGA3D_INVALID_ID);
-    SVK_LOG("dx: context cid %u -> 0x%x\n", cid, st);
+    SVK_LOG_FEW(100, "dx: context cid %u -> 0x%x\n", cid, st);
     if (NT_SUCCESS(st))
         ctx->Cid = cid;
+    else
+        svk_id_put(a, a->CidMap, SVK_ID_MAX_DXCONTEXTS, cid);
     return st;
 }
 
@@ -180,10 +204,39 @@ void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *ctx)
 {
     UCHAR buf[64];
     SVK_CMDBUF c = { buf, 0, sizeof(buf) };
+    ULONG i;
+    if (ctx->Cid == SVGA3D_INVALID_ID || ctx->Cid == 0)
+        return;
     ((SVGA3dCmdDXDestroyContext *)put(&c, SVGA_3D_CMD_DX_DESTROY_CONTEXT, sizeof(SVGA3dCmdDXDestroyContext)))->cid = ctx->Cid;
     run(a, &c, SVGA3D_INVALID_ID);
-    /* The MOBs (context, cotables) stay defined in the device's MOB table;
-       their memory is only freed with the adapter for now. */
+    /* then its MOBs (context, cotables, shader code) and their memory */
+    for (i = 0; i <= SVGA_COTABLE_MAX; i++) {
+        ULONG id = i < SVGA_COTABLE_MAX ? ctx->CoTableMob[i] : ctx->CtxMobId;
+        PVOID *mem = i < SVGA_COTABLE_MAX ? &ctx->CoTable[i] : &ctx->CtxMob;
+        if (id) {
+            ((SVGA3dCmdDestroyGBMob *)put(&c, SVGA_3D_CMD_DESTROY_GB_MOB, sizeof(SVGA3dCmdDestroyGBMob)))->mobid = id;
+            run(a, &c, SVGA3D_INVALID_ID);
+            free_mobid(a, id);
+        }
+        if (*mem) {
+            svk_free_contig(*mem);
+            *mem = NULL;
+        }
+        if (i < SVGA_COTABLE_MAX)
+            ctx->CoTableMob[i] = 0;
+        else
+            ctx->CtxMobId = 0;
+    }
+    while (ctx->ShaderMobs) {
+        SVK_SHADER_MOB *m = ctx->ShaderMobs;
+        ctx->ShaderMobs = m->Next;
+        ((SVGA3dCmdDestroyGBMob *)put(&c, SVGA_3D_CMD_DESTROY_GB_MOB, sizeof(SVGA3dCmdDestroyGBMob)))->mobid = m->MobId;
+        run(a, &c, SVGA3D_INVALID_ID);
+        free_mobid(a, m->MobId);
+        svk_free_contig(m->Mem);
+        ExFreePoolWithTag(m, SVK_POOL_TAG);
+    }
+    svk_id_put(a, a->CidMap, SVK_ID_MAX_DXCONTEXTS, ctx->Cid);
     ctx->Cid = SVGA3D_INVALID_ID;
 }
 
@@ -287,6 +340,20 @@ static void upload_shader(SVK_ADAPTER *a, SVK_CONTEXT *ctx, const SVK_UCMD_SHADE
         return;
     RtlCopyMemory(mem, b + 1, b->Bytes);
     mobid = new_mobid(a);
+    {
+        SVK_SHADER_MOB *m = ExAllocatePoolWithTag(NonPagedPool, sizeof(*m), SVK_POOL_TAG);
+        if (m == NULL || mobid == 0) {
+            if (m)
+                ExFreePoolWithTag(m, SVK_POOL_TAG);
+            free_mobid(a, mobid);
+            svk_free_contig(mem);
+            return;
+        }
+        m->MobId = mobid;
+        m->Mem = mem;
+        m->Next = ctx->ShaderMobs;
+        ctx->ShaderMobs = m;
+    }
     put_mob(&c, mobid, (ULONGLONG)pa.QuadPart, size);
     run(a, &c, SVGA3D_INVALID_ID);
     d = put(&c, SVGA_3D_CMD_DX_DEFINE_SHADER, sizeof(*d));
@@ -301,7 +368,7 @@ static void upload_shader(SVK_ADAPTER *a, SVK_CONTEXT *ctx, const SVK_UCMD_SHADE
     st = run(a, &c, ctx->Cid);
     SVK_LOG_FIRST(20, "dx: shader %u type %u %u bytes mob %u -> 0x%x\n", b->ShaderId, b->Type,
                   b->Bytes, mobid, st);
-    /* TODO: free the shader memory and MOB when the shader is destroyed */
+    /* the shader memory and MOB go with the context (svk_dx_destroy_context) */
 }
 
 void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)

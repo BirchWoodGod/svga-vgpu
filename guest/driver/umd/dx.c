@@ -25,7 +25,18 @@ typedef struct _SVU_RESOURCE {
     UINT Mips, Layers;
     UINT Bw, Bh, Bb;             /* block width/height in texels, bytes per block */
     UINT MappedSub, MappedType;
+    UCHAR *Shadow;               /* big dynamic buffers: Map writes here (write-watched pages) */
+    BOOL InRing;                 /* constant buffer: current contents live in the device's CB ring */
+    struct _SVU_RESOURCE *RingChunk;
+    UINT RingOff;
 } SVU_RESOURCE;
+
+#define SVU_CBRING_SIZE (128 * 1024)   /* per chunk */
+
+static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
+
+/* dynamic buffers at least this big are mapped through a write-watched shadow */
+#define SVU_SHADOW_MIN (256 * 1024)
 
 typedef struct _SVU_VIEW {
     UINT Id;                     /* cotable id: keep first (input layouts and states read it) */
@@ -85,6 +96,25 @@ static void id_free(SVU_DEVICE *d, UINT type, UINT id)
 /* Command stream                                                      */
 /* ------------------------------------------------------------------ */
 
+/* why the UMD submits: logged every 2000 submissions (bring-up profiling) */
+static const char *const g_flush_why[] = { "other", "full", "destroy", "map", "unmap",
+                                           "cb-ring-wrap", "update", "flush-ddi", "present" };
+static LONG g_flush_count[9];
+
+static void svu_flush_why(int why, SVU_DEVICE *d)
+{
+    LONG n;
+    if (d->CmdUsed == 0)
+        return;
+    InterlockedIncrement(&g_flush_count[why]);
+    n = InterlockedIncrement(&g_flush_count[0]);
+    if (n % 2000 == 0)
+        svu_log("submissions %ld: full %ld destroy %ld map %ld unmap %ld ring %ld update %ld flush %ld present %ld\n",
+                n, g_flush_count[1], g_flush_count[2], g_flush_count[3], g_flush_count[4],
+                g_flush_count[5], g_flush_count[6], g_flush_count[7], g_flush_count[8]);
+    svu_flush(d);
+}
+
 void svu_flush(SVU_DEVICE *d)
 {
     D3DDDICB_RENDER r;
@@ -108,6 +138,7 @@ void svu_flush(SVU_DEVICE *d)
     d->PatchList = r.pNewPatchLocationList;
     d->PatchSize = r.NewPatchLocationListSize;
     d->CmdUsed = d->AllocUsed = d->PatchUsed = 0;
+    d->CbAdvance = TRUE;
 }
 
 /* Reserve room for one command (id + body); returns the body. */
@@ -118,7 +149,7 @@ static void *cmd(SVU_DEVICE *d, UINT id, UINT body)
     /* keep well inside the buffer: the KMD adds its own header per submission */
     if (d->CmdUsed + need > d->CmdSize / 2 || d->AllocUsed + 40 > d->AllocSize ||
         d->PatchUsed + 40 > d->PatchSize)
-        svu_flush(d);
+        svu_flush_why(1, d);
     h = (SVGA3dCmdHeader *)((UCHAR *)d->Cmd + d->CmdUsed);
     h->id = id;
     h->size = body;
@@ -417,19 +448,34 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
     al.hResource = hRT.handle;
     al.NumAllocations = 1;
     al.pAllocationInfo = &ai;
+    if (a->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) {
+        /*
+         * Windows 11's dxgkrnl refuses a shared allocation that the KMD makes
+         * CPU visible (AllocateCb -> E_INVALIDARG; DWM and the shell share
+         * their surfaces). Windows 7 accepts it. Shared resources aren't mapped.
+         */
+        r->Info.Flags |= SVK_ALLOC_F_SHARED | SVK_ALLOC_F_NOCPU;
+    }
     hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
     {
         static LONG n;
-        if (FAILED(hr) || InterlockedIncrement(&n) <= 200)
-            svu_log("CreateResource dim %u fmt %u %ux%ux%u mips %u layers %u bind 0x%x usage %u size %u -> 0x%x\n",
+        if (FAILED(hr) || (a->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) ||
+            InterlockedIncrement(&n) <= 200)
+            svu_log("CreateResource dim %u fmt %u %ux%ux%u mips %u layers %u bind 0x%x usage %u misc 0x%x cpu 0x%x size %u -> 0x%x\n",
                     a->ResourceDimension, a->Format, w, h, r->Info.Depth, r->Mips, r->Layers,
-                    a->BindFlags, a->Usage, r->Info.Size, hr);
+                    a->BindFlags, a->Usage, a->MiscFlags, a->MapFlags, r->Info.Size, hr);
     }
     if (FAILED(hr)) {
         d->UM->pfnSetErrorCb(d->hRTCoreLayer, hr);
         return;
     }
     r->hAlloc = ai.hAllocation;
+    if (a->ResourceDimension == D3D10DDIRESOURCE_BUFFER && a->Usage == D3D10_DDI_USAGE_DYNAMIC &&
+        r->Info.Size >= SVU_SHADOW_MIN) {
+        r->Shadow = VirtualAlloc(NULL, r->Info.Size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+        if (r->Shadow)
+            ResetWriteWatch(r->Shadow, r->Info.Size);
+    }
 
     if (a->pInitialDataUP) {
         D3DDDICB_LOCK lk;
@@ -467,7 +513,16 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     SVU_DEVICE *d = DEV(hDev);
     SVU_RESOURCE *r = RES(hRes);
     D3DDDICB_DEALLOCATE de;
-    svu_flush(d);
+    UINT st, slot;
+    svu_flush_why(2, d);
+    for (st = 0; st < 3; st++)
+        for (slot = 0; slot < 16; slot++)
+            if (d->BoundCb[st][slot] == r)
+                d->BoundCb[st][slot] = NULL;
+    if (r->Shadow) {
+        VirtualFree(r->Shadow, 0, MEM_RELEASE);
+        r->Shadow = NULL;
+    }
     if (r->hAlloc == 0)
         return;
     ZeroMemory(&de, sizeof(de));
@@ -495,14 +550,37 @@ static void APIENTRY resource_map(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes
     HRESULT hr;
     (void)flags;
 
+    if (r->InRing) {
+        r->InRing = FALSE;        /* mapped in place again: its slots go back to it */
+        rebind_cb(d, r);
+    }
+    if (r->Shadow && type != D3D10_DDI_MAP_READ && type != D3D10_DDI_MAP_READWRITE) {
+        /* the GPU copy is updated at Unmap from the pages written */
+        r->Mapped = TRUE;
+        r->MappedSub = sub;
+        r->MappedType = type;
+        out->pData = r->Shadow;
+        out->RowPitch = r->Info.Width;
+        out->DepthPitch = r->Info.Width;
+        return;
+    }
     if (type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE) {
         SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
         ref_sid(d, &rb->sid, r, TRUE);
     }
-    svu_flush(d);
     ZeroMemory(&lk, sizeof(lk));
     lk.hAllocation = r->hAlloc;
+    if (type == D3D10_DDI_MAP_WRITE_NOOVERWRITE)
+        lk.Flags.IgnoreSync = 1;  /* the app promises not to touch what queued draws read */
+    else
+        svu_flush_why(3, d);
     hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+    if (FAILED(hr) && lk.Flags.IgnoreSync) {
+        /* VidMm refuses IgnoreSync for our VRAM segment: wait the old way */
+        lk.Flags.IgnoreSync = 0;
+        svu_flush_why(3, d);
+        hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+    }
     if (FAILED(hr)) {
         svu_log("Map type %u sub %u -> 0x%x\n", type, sub, hr);
         d->UM->pfnSetErrorCb(d->hRTCoreLayer, hr);
@@ -546,6 +624,43 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
     (void)sub;
     if (!r->Mapped)
         return;
+    if (r->Shadow && r->MappedType != D3D10_DDI_MAP_READ && r->MappedType != D3D10_DDI_MAP_READWRITE) {
+        static PVOID pages[65536];   /* 256 MB of 4 KB pages */
+        ULONG_PTR n = ARRAYSIZE(pages), i;
+        ULONG psize;
+        UINT lo = ~0u, hi = 0;
+        D3DDDICB_LOCK lk;
+        r->Mapped = FALSE;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, r->Shadow, r->Info.Size, pages, &n, &psize) != 0 || n == 0)
+            return;
+        ZeroMemory(&lk, sizeof(lk));
+        lk.hAllocation = r->hAlloc;
+        if (r->MappedType == D3D10_DDI_MAP_WRITE_NOOVERWRITE)
+            lk.Flags.IgnoreSync = 1;
+        else
+            svu_flush_why(4, d);                   /* queued draws still read the old contents */
+        if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk))) {
+            lk.Flags.IgnoreSync = 0;
+            svu_flush_why(4, d);
+            if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
+                return;
+        }
+        for (i = 0; i < n; i++) {
+            UINT off = (UINT)((UCHAR *)pages[i] - r->Shadow);
+            UINT len = off + psize > r->Info.Size ? r->Info.Size - off : psize;
+            CopyMemory((UCHAR *)lk.pData + off, r->Shadow + off, len);
+            if (off < lo) lo = off;
+            if (off + len > hi) hi = off + len;
+        }
+        ul.NumAllocations = 1;
+        ul.phAllocations = &r->hAlloc;
+        d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
+        {
+            D3D10_DDI_BOX box = { (LONG)lo, 0, 0, (LONG)hi, 1, 1 };
+            update_image(d, r, 0, &box);
+        }
+        return;
+    }
     ul.NumAllocations = 1;
     ul.phAllocations = &r->hAlloc;
     d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
@@ -553,6 +668,108 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
     /* the host copy needs the new data (staging uploads too: a copy reads the host copy) */
     if (r->MappedType != D3D10_DDI_MAP_READ)
         update_image(d, r, r->MappedSub, NULL);
+}
+
+static SVU_RESOURCE *cb_ring(SVU_DEVICE *d, UINT idx)
+{
+    SVU_RESOURCE *r;
+    D3DDDICB_ALLOCATE al;
+    D3DDDI_ALLOCATIONINFO ai;
+    UINT bpp, rgba;
+    HRESULT hr;
+
+    if (d->CbChunk[idx] || d->CbRingFailed)
+        return d->CbChunk[idx];
+    r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
+    if (r == NULL) {
+        d->CbRingFailed = TRUE;
+        return NULL;
+    }
+    r->Dimension = D3D10DDIRESOURCE_BUFFER;
+    r->Format = DXGI_FORMAT_UNKNOWN;
+    r->BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+    r->Mips = r->Layers = 1;
+    r->Bw = r->Bh = r->Bb = 1;
+    r->Info.Magic = SVK_ALLOC_MAGIC;
+    r->Info.Type = SVK_ALLOC_GENERIC;
+    r->Info.SvgaFormat = svga_format(DXGI_FORMAT_UNKNOWN, &bpp, &rgba);
+    r->Info.Bpp = 8;
+    r->Info.Width = SVU_CBRING_SIZE;
+    r->Info.Height = r->Info.Depth = r->Info.MipLevels = r->Info.ArraySize = 1;
+    r->Info.Pitch = r->Info.Size = SVU_CBRING_SIZE;
+    r->Info.SurfaceFlags = SVGA3D_SURFACE_BIND_CONSTANT_BUFFER;
+    ZeroMemory(&ai, sizeof(ai));
+    ai.pPrivateDriverData = &r->Info;
+    ai.PrivateDriverDataSize = sizeof(r->Info);
+    ZeroMemory(&al, sizeof(al));
+    al.NumAllocations = 1;
+    al.pAllocationInfo = &ai;
+    hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
+    if (idx == 0 || FAILED(hr))
+        svu_log("constant buffer ring chunk %u (%u KB) -> 0x%x\n", idx, SVU_CBRING_SIZE / 1024, hr);
+    if (FAILED(hr)) {
+        HeapFree(GetProcessHeap(), 0, r);
+        d->CbRingFailed = TRUE;
+        return NULL;
+    }
+    r->hAlloc = ai.hAllocation;
+    d->CbChunk[idx] = r;
+    return r;
+}
+
+/*
+ * Constant buffer update without a GPU round trip per call: the data goes
+ * to a fresh slice of one of 8 ring chunks (separate allocations), its host
+ * copy is updated in stream order and the buffer's slots are rebound to it.
+ * After each submission writing moves to the next chunk, so locking a chunk
+ * (which waits for submitted work that uses it) rarely has to wait. Chunks
+ * can't stay locked: VidMm refuses to render with a locked allocation and
+ * IgnoreSync locks of our VRAM segment.
+ */
+static BOOL cb_update_ring(SVU_DEVICE *d, SVU_RESOURCE *r, const void *data)
+{
+    SVU_RESOURCE *ring;
+    UINT size = r->Info.Width, need = (size + 255) & ~255u;
+    D3DDDICB_LOCK lk;
+    D3DDDICB_UNLOCK ul;
+    D3D10_DDI_BOX box;
+    HRESULT hr;
+
+    if (need == 0 || need > 64 * 1024 || d->CbRingFailed)
+        return FALSE;
+    if (d->CbAdvance || d->CbRingOff + need > SVU_CBRING_SIZE) {
+        d->CbCur = (d->CbCur + 1) % 8;
+        d->CbRingOff = 0;
+        d->CbAdvance = FALSE;
+    }
+    ring = cb_ring(d, d->CbCur);
+    if (ring == NULL)
+        return FALSE;
+    ZeroMemory(&lk, sizeof(lk));
+    lk.hAllocation = ring->hAlloc;
+    lk.Flags.WriteOnly = 1;
+    hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+    if (FAILED(hr)) {
+        static LONG m;
+        if (InterlockedIncrement(&m) <= 5)
+            svu_log("cb ring: lock failed 0x%x\n", hr);
+        return FALSE;
+    }
+    CopyMemory((UCHAR *)lk.pData + d->CbRingOff, data, size);
+    ul.NumAllocations = 1;
+    ul.phAllocations = &ring->hAlloc;
+    d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
+    box.left = d->CbRingOff;
+    box.right = d->CbRingOff + size;
+    box.top = box.front = 0;
+    box.bottom = box.back = 1;
+    update_image(d, ring, 0, &box);
+    r->InRing = TRUE;
+    r->RingChunk = ring;
+    r->RingOff = d->CbRingOff;
+    d->CbRingOff += need;
+    rebind_cb(d, r);
+    return TRUE;
 }
 
 static void APIENTRY update_subresource_up(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, UINT sub,
@@ -568,6 +785,21 @@ static void APIENTRY update_subresource_up(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESO
 
     if (r->hAlloc == 0 || data == NULL)
         return;
+    {
+        static LONG n;
+        LONG k = InterlockedIncrement(&n);
+        if (k <= 40 || k % 1000 == 0)
+            svu_log("UpdateSubresourceUP #%ld bind 0x%x usage %u dim %u width %u sub %u box %d,%d-%d,%d\n", k, r->BindFlags,
+                    r->Usage, r->Dimension, r->Info.Width, sub, box ? (int)box->left : -1, box ? (int)box->top : -1,
+                    box ? (int)box->right : -1, box ? (int)box->bottom : -1);
+    }
+    if ((r->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) &&
+        (box == NULL || (box->left == 0 && (UINT)box->right >= r->Info.Width)) && cb_update_ring(d, r, data))
+        return;
+    if (r->InRing) {
+        r->InRing = FALSE;        /* written in place again: its slots go back to it */
+        rebind_cb(d, r);
+    }
     off = sub_layout(r, sub, &pitch, &slice, &rows, &depth);
     if (box) {
         x0 = box->left / r->Bw * r->Bb;
@@ -585,7 +817,7 @@ static void APIENTRY update_subresource_up(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESO
         nrows = 1;
         nz = 1;
     }
-    svu_flush(d);                   /* earlier draws see the old contents */
+    svu_flush_why(6, d);                   /* earlier draws see the old contents */
     ZeroMemory(&lk, sizeof(lk));
     lk.hAllocation = r->hAlloc;
     if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
@@ -1149,18 +1381,40 @@ static void APIENTRY set_rasterizer_state(D3D10DDI_HDEVICE hDev, D3D10DDI_HRASTE
 /* Stage bindings                                                      */
 /* ------------------------------------------------------------------ */
 
-static void set_cbs(SVU_DEVICE *d, UINT type, UINT start, UINT n, const D3D10DDI_HRESOURCE *bufs)
+static void bind_cb(SVU_DEVICE *d, UINT type, UINT slot, SVU_RESOURCE *r)
 {
-    UINT i;
-    for (i = 0; i < n; i++) {
-        SVU_RESOURCE *r = bufs[i].pDrvPrivate;
-        SVGA3dCmdDXSetSingleConstantBuffer *c = cmd(d, SVGA_3D_CMD_DX_SET_SINGLE_CONSTANT_BUFFER, sizeof(*c));
-        c->slot = start + i;
-        c->type = type;
+    SVGA3dCmdDXSetSingleConstantBuffer *c = cmd(d, SVGA_3D_CMD_DX_SET_SINGLE_CONSTANT_BUFFER, sizeof(*c));
+    c->slot = slot;
+    c->type = type;
+    if (r && r->hAlloc && r->InRing && r->RingChunk) {
+        ref_sid(d, &c->sid, r->RingChunk, FALSE);
+        c->offsetInBytes = r->RingOff;
+    } else {
         ref_sid(d, &c->sid, r && r->hAlloc ? r : NULL, FALSE);
         c->offsetInBytes = 0;
-        c->sizeInBytes = r && r->hAlloc ? r->Info.Width : 0;
     }
+    c->sizeInBytes = r && r->hAlloc ? r->Info.Width : 0;
+}
+
+static void set_cbs(SVU_DEVICE *d, UINT type, UINT start, UINT n, const D3D10DDI_HRESOURCE *bufs)
+{
+    UINT i, st = type - SVGA3D_SHADERTYPE_VS;
+    for (i = 0; i < n; i++) {
+        SVU_RESOURCE *r = bufs[i].pDrvPrivate;
+        if (st < 3 && start + i < 16)
+            d->BoundCb[st][start + i] = r;
+        bind_cb(d, type, start + i, r);
+    }
+}
+
+/* A constant buffer's contents moved (into or out of the ring): rebind its slots. */
+static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r)
+{
+    UINT st, slot;
+    for (st = 0; st < 3; st++)
+        for (slot = 0; slot < 16; slot++)
+            if (d->BoundCb[st][slot] == r)
+                bind_cb(d, SVGA3D_SHADERTYPE_VS + st, slot, r);
 }
 
 static void APIENTRY vs_set_cbs(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HRESOURCE *b) { set_cbs(DEV(h), SVGA3D_SHADERTYPE_VS, s, n, b); }
@@ -1326,7 +1580,7 @@ static void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE hDev, UINT count, U
 
 static void APIENTRY flush(D3D10DDI_HDEVICE hDev)
 {
-    svu_flush(DEV(hDev));
+    svu_flush_why(7, DEV(hDev));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1385,7 +1639,7 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
         rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
         ref_sid(d, &rb->sid, &sh, TRUE);
     }
-    svu_flush(d);
+    svu_flush_why(8, d);
     ZeroMemory(&cb, sizeof(cb));
     cb.hSrcAllocation = src ? (src->hShadow ? src->hShadow : src->hAlloc) : 0;
     cb.hDstAllocation = dst ? dst->hAlloc : 0;
@@ -1443,6 +1697,24 @@ static HRESULT APIENTRY dxgi_ok(void *p)
 /* ------------------------------------------------------------------ */
 /* Table                                                               */
 /* ------------------------------------------------------------------ */
+
+void svu_device_fini(SVU_DEVICE *d)
+{
+    UINT i;
+    svu_flush(d);
+    for (i = 0; i < 8; i++) {
+        SVU_RESOURCE *ring = d->CbChunk[i];
+        D3DDDICB_DEALLOCATE de;
+        if (ring == NULL)
+            continue;
+        ZeroMemory(&de, sizeof(de));
+        de.NumAllocations = 1;
+        de.HandleList = &ring->hAlloc;
+        d->KT->pfnDeallocateCb(d->hRTDevice.handle, &de);
+        HeapFree(GetProcessHeap(), 0, ring);
+        d->CbChunk[i] = NULL;
+    }
+}
 
 HRESULT svu_device_init(SVU_DEVICE *d)
 {

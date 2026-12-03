@@ -109,6 +109,13 @@ NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOC
 {
     UINT i;
 
+    if (pArg->NumAllocations && pArg->pAllocationInfo[0].pPrivateDriverData &&
+        pArg->pAllocationInfo[0].PrivateDriverDataSize >= sizeof(SVK_ALLOC_INFO) &&
+        (((const SVK_ALLOC_INFO *)pArg->pAllocationInfo[0].pPrivateDriverData)->Flags & SVK_ALLOC_F_SHARED))
+        SVK_LOG_FEW(30, "CreateAllocation shared: flags 0x%x n %u resource data %u alloc data %u\n",
+                    pArg->Flags.Value, pArg->NumAllocations, pArg->PrivateDriverDataSize,
+                    pArg->pAllocationInfo[0].PrivateDriverDataSize);
+
     for (i = 0; i < pArg->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *ai = &pArg->pAllocationInfo[i];
         SVK_ALLOCATION *alloc;
@@ -136,7 +143,7 @@ NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOC
         ai->EvictionSegmentSet = 0;
         ai->MaximumRenamingListLength = 0;
         ai->Flags.Value = 0;
-        ai->Flags.CpuVisible = 1;
+        ai->Flags.CpuVisible = (in->Flags & SVK_ALLOC_F_NOCPU) ? 0 : 1;
         ai->pAllocationUsageHint = NULL;
         ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
         if (in->Type == SVK_ALLOC_PRIMARY) {
