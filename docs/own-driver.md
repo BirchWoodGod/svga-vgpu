@@ -424,6 +424,10 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     surface ids (`SVGA3D_MAX_SURFACE_IDS`) are used up, then `AllocateCb` fails
     (D3DERR_OUTOFVIDEOMEMORY) and the device is removed. VidMm paging also grows with the count
     (tens of thousands of transfers) and the frame rate falls with it.
+37. **Numbers (Chupathingy a10 intro, Windows 7, 640x480, 512 MB VRAM):** old KMD (synchronous buffers)
+    ~19-20 fps in the 10-40 s window; async ring + queued surface define/destroy + `ref_sid` cache
+    ~26 fps there (27.9 fps over 49 s, median 25 ms/frame). KMD time spent waiting: 25-50% -> ~10% (the
+    per-frame drain before the present blit; a host-side present would remove it). Host busy 10-30%.
 
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
