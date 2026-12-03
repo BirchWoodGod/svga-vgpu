@@ -88,7 +88,7 @@ NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
     d->size.depth = alloc->Info.Depth ? alloc->Info.Depth : 1;
     d->arraySize = alloc->Info.ArraySize > 1 ? alloc->Info.ArraySize : 0;
     st = run(a, &c, SVGA3D_INVALID_ID);
-    SVK_LOG("dx: surface sid %u fmt %u %ux%u flags 0x%llx size 0x%x -> 0x%x\n", alloc->Sid,
+    SVK_LOG_FEW(40, "dx: surface sid %u fmt %u %ux%u flags 0x%llx size 0x%x -> 0x%x\n", alloc->Sid,
             alloc->Info.SvgaFormat, alloc->Info.Width, alloc->Info.Height,
             alloc->Info.SurfaceFlags, alloc->Info.Size, st);
     return st;
@@ -137,7 +137,7 @@ NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *ctx)
     NTSTATUS st;
     SVGA3dCmdDXBindContext *bc;
 
-    SVK_LOG("dx: create context (cid %u)\n", cid);
+    SVK_LOG_FEW(40, "dx: create context (cid %u)\n", cid);
     if (cid >= 64)
         return STATUS_INSUFFICIENT_RESOURCES;
     ((SVGA3dCmdDXDefineContext *)put(&c, SVGA_3D_CMD_DX_DEFINE_CONTEXT, sizeof(SVGA3dCmdDXDefineContext)))->cid = cid;

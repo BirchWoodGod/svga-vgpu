@@ -8,7 +8,7 @@
 #   scripts/win11-vm.sh setup-iso          build VM_DIR/setup.iso (autounattend + driver + test runner)
 #   scripts/win11-vm.sh job DIR            build VM_DIR/job-<name>.iso from DIR (job.ps1 + files)
 #   W11_ISO=Win11.iso scripts/win11-vm.sh install   create the disk and install unattended
-#   scripts/win11-vm.sh start [vgpu]       boot (vgpu 9, 10 or 11; default 11)
+#   scripts/win11-vm.sh start [vgpu] [qemu args...]  boot (vgpu 9, 10 or 11; default 11)
 #
 # Environment:
 #   VM_DIR      VM files (default ./vm/win11; UNIX socket paths must stay < 108 bytes)
@@ -18,6 +18,7 @@
 #   VM_RAM_GIB  guest RAM (default 8); VM_DISK_GIB (default 80)
 #   VMVGA_DEBUG on|off; VMVGA_GUESTINFO "key=value;..." (patch 0012);
 #   VMVGA_CAP2_EXTRA (patch 0013), VMVGA_DEVCAP_OVERRIDE (patch 0014), VMVGA_HP_QUEUE (0017).
+#   VM_GPU      vmvga (default) or std (recovery boot without the SVGA device)
 #   VM_NET      none (default: no network card) or user: an e1000e card on QEMU's
 #               user-mode network (slirp: NAT, outgoing only, no host ports forwarded;
 #               note the guest can still reach host services on 10.0.2.2)
@@ -107,7 +108,12 @@ run() { # [vgpu] [extra qemu args...]
 		echo 'start=2048, type=c' | sfdisk -q "$V/xfer.img"
 		mformat -i "$V/xfer.img@@1M" -F -v XFER ::
 	fi
-	local nic
+	local nic gpu
+	if [[ ${VM_GPU:-vmvga} == std ]]; then # recovery boot: plain VGA, the SVGA driver doesn't load
+		gpu=(-vga std)
+	else
+		gpu=(-vga none -device "vmvga,3d=on,vgpu=$vgpu,vgamem_mb=128,surface_mb=${VMVGA_SURFACE_MB:-2048},debug=${VMVGA_DEBUG:-off},bus=pcie.0,addr=0x10")
+	fi
 	case ${VM_NET:-none} in
 	none) nic=(-nic none) ;;
 	user) nic=(-nic user,model=e1000e) ;; # Windows 11 has the e1000e driver inbox
@@ -131,7 +137,7 @@ run() { # [vgpu] [extra qemu args...]
 		-drive if=none,id=cd1,media=cdrom,readonly=on,file="${SETUP_ISO:-$V/setup.iso}" -device ide-cd,drive=cd1,bus=ide.2,id=cdsetup \
 		-drive if=none,id=xfer,format=raw,file="$V/xfer.img" -device qemu-xhci,id=xhci -device usb-storage,drive=xfer,bus=xhci.0 \
 		-device usb-tablet,bus=xhci.0 \
-		-vga none -device "vmvga,3d=on,vgpu=$vgpu,vgamem_mb=128,surface_mb=${VMVGA_SURFACE_MB:-2048},debug=${VMVGA_DEBUG:-off},bus=pcie.0,addr=0x10" \
+		"${gpu[@]}" \
 		-device ich9-intel-hda -device hda-duplex,audiodev=snd0 -audiodev none,id=snd0 \
 		"${nic[@]}" -display "${VM_DISPLAY:-none}" -qmp unix:"$V/qmp.sock",server=on,wait=off "$@"
 }
@@ -149,6 +155,6 @@ install)
 	run 11 -drive "if=none,id=cd0,media=cdrom,readonly=on,file=$(realpath "$W11_ISO")" \
 		-device ide-cd,drive=cd0,bus=ide.1,id=cdwin,bootindex=2
 	;;
-start) run "${2:-11}" ;;
+start) shift; run "${1:-11}" "${@:2}" ;; # extra args after vgpu go to QEMU
 *) sed -n '2,28p' "$0" >&2; exit 1 ;;
 esac

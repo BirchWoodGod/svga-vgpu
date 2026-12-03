@@ -41,7 +41,7 @@ cflags=(
     -Wno-ignored-attributes -Wno-microsoft-enum-forward-reference
     -D_AMD64_ -DAMD64 -D_WIN64 -D_KERNEL_MODE
     -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
-    -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1 ${KMD_DEFS:-}
+    -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1 -DNT_INLINE_GET_CURRENT_IRQL ${KMD_DEFS:-}
     /I"$here/include" /I"$here/include/svga" -imsvc "$ci/km/crt" -imsvc "$ci/km" -imsvc "$ci/wshared" -imsvc "$ci/sshared"
 )
 objs=()
@@ -51,7 +51,7 @@ for src in "$here"/kmd/*.c; do
     objs+=("$o")
 done
 
-lld-link /nologo /driver /subsystem:native,6.01 /entry:GsDriverEntry /nodefaultlib \
+lld-link /nologo /driver /subsystem:native,6.01 /entry:GsDriverEntry /nodefaultlib /tsaware:no \
     /machine:x64 /release /opt:ref /opt:icf /debug /pdb:"$OUT/svgavgpu.pdb" \
     /out:"$OUT/svgavgpu.sys" "${objs[@]}" \
     "$lib/BufferOverflowK.lib" "$lib/ntoskrnl.lib" "$lib/hal.lib" "$lib/displib.lib" \

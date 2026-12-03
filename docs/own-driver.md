@@ -308,6 +308,28 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     buffer into a hidden plain surface, reads that back and asks the kernel to present it (the
     KMD's present blt swaps R/B between RGBA back buffers and the BGRA primary).
 
+### Windows 11 24H2 (build 26100) smoke test (2026-12-03)
+
+18. **Kernel image flags:** Windows 11's loader refuses a native (driver) image whose
+    DllCharacteristics has `IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE` (0x8000), which
+    lld-link sets by default: `MiObtainSectionForDriver` returns STATUS_CONFLICTING_ADDRESSES,
+    IopLoadDriver fails and PnP reports `0xC000026C` (Code 39). Windows 7 doesn't check.
+    Fix: link with `/tsaware:no` (build.sh). Found by tracing IopLoadDriver on QEMU's gdb stub
+    with the public ntoskrnl symbols. Imports were not the problem (all exported by 26100).
+19. With that, our WDDM 1.1 KMD loads on Windows 11 unchanged (DxgkInitialize OK, StartDevice,
+    DX context self-test, CommitVidPn, boot spinner on our screen object). Windows 11 does
+    *not* reject a WDDM 1.1 driver. dwm.exe and LogonUI.exe open our UMD at FL 11_0 and then
+    need DDIs the triangle didn't: BGRA textures with SRV bind (`CreateResource fmt 87` was
+    refused), blend/depth/rasterizer/sampler state objects, shader resource views, samplers,
+    element layouts, vertex/index/constant buffers, DrawIndexedInstanced, UpdateSubresourceUP,
+    CopyRegion, scissor rects. With those stubbed DWM restarts in a loop and logon never shows.
+    The same DDIs are what Chupathingy's bgfx renderer needs on Windows 7.
+20. Logging: debugcon lines from several CPUs interleaved byte by byte; the KMD now writes each
+    line with one `rep outsb` (one KVM exit per line). Per-object logs are capped
+    (`SVK_LOG_FEW`). DWM (Window Manager\DWM-1) can write the UMD log only if
+    `C:\svgadrv\logs` grants Everyone write. Win11 harness: `scripts/win11-vm.sh` gained
+    `VM_GPU=std` (boot without vmvga, e.g. to swap driver files when DWM can't start).
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,

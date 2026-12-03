@@ -41,6 +41,9 @@ typedef struct _SVK_ALLOC_INFO {
     unsigned int Rgba;           /* pixel layout for blits: 1 = R8G8B8A8 (swap with BGRA) */
 } SVK_ALLOC_INFO;
 
+/* Escape: UMD log line {UINT magic; char text[]} -> KMD debug port */
+#define SVK_ESCAPE_LOG  0x53564c47 /* 'SVLG' */
+
 /* private commands in the UMD stream (SVGA3dCmdHeader id) */
 #define SVK_UCMD_BASE   0x53560100
 #define SVK_UCMD_SHADER (SVK_UCMD_BASE + 1)   /* SVK_UCMD_SHADER_BODY + code */

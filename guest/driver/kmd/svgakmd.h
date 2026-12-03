@@ -32,6 +32,9 @@ void svk_log(const char *fmt, ...);
 extern BOOLEAN g_svk_debugcon;
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
+/* the first few times per call site only (noisy per-object logs) */
+#define SVK_LOG_FEW(n, ...) do { static LONG c_; if (InterlockedIncrement(&c_) <= (n)) svk_log(__VA_ARGS__); } while (0)
+void svk_debugcon_write(const char *p, size_t n);
 void svk_log_backtrace(const char *what);
 void svk_log_acpi_children(PDEVICE_OBJECT pdo, ULONG flags);
 /* Log only the first n times a site is reached (bring-up tracing). */
@@ -44,9 +47,16 @@ void svk_log_acpi_children(PDEVICE_OBJECT pdo, ULONG flags);
  * interrupt on the same CPU can never spin on a lock its thread holds.
  * Keep the critical sections short.
  */
+/*
+ * IRQL = CR8 on x64. The WDK header declares KeGetCurrentIrql as a kernel
+ * import here, and Windows 11's kernel no longer exports it.
+ */
+unsigned __int64 __readcr8(void);
+#define svk_irql() ((KIRQL)__readcr8())
+
 static __inline KIRQL svk_lock(PKSPIN_LOCK l)
 {
-    KIRQL old = KeGetCurrentIrql();
+    KIRQL old = svk_irql();
     if (old < HIGH_LEVEL)
         KeRaiseIrql(HIGH_LEVEL, &old);
     KeAcquireSpinLockAtDpcLevel(l);

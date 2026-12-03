@@ -32,11 +32,13 @@ void svk_log(const char *fmt, ...)
 
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "svgavgpu: %s", buf);
     if (g_svk_debugcon) {
-        static const char prefix[] = "svgavgpu: ";
-        for (i = 0; prefix[i]; i++)
-            WRITE_PORT_UCHAR((PUCHAR)SVK_DEBUGCON_PORT, (UCHAR)prefix[i]);
-        for (i = 0; buf[i]; i++)
-            WRITE_PORT_UCHAR((PUCHAR)SVK_DEBUGCON_PORT, (UCHAR)buf[i]);
+        /* one rep outsb per line: KVM hands the whole string to QEMU in one
+         * exit, so lines from different CPUs don't interleave */
+        char line[268] = "svgavgpu: ";
+        size_t n = 10;
+        for (i = 0; buf[i] && n < sizeof(line); i++)
+            line[n++] = buf[i];
+        svk_debugcon_write(line, n);
     }
 }
 
@@ -320,7 +322,7 @@ void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT pree
         c.Data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         c.Data.DmaCompleted.SubmissionFenceId = fence;
     }
-    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+    if (svk_irql() > DISPATCH_LEVEL) {
         /* Already at device IRQL (called inside a synchronized routine). */
         svk_notify_sync(&c);
     } else {
@@ -331,7 +333,7 @@ void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT pree
     {
         static LONG once;
         if (InterlockedExchange(&once, 1) == 0)
-            SVK_LOG("first fence %u completed at IRQL %u\n", fence, (ULONG)KeGetCurrentIrql());
+            SVK_LOG("first fence %u completed at IRQL %u\n", fence, (ULONG)svk_irql());
     }
     a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
@@ -489,7 +491,7 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
         pArg->pInfo->AllocationListSize = 64;
         pArg->pInfo->PatchLocationListSize = 1024;
     }
-    SVK_LOG("CreateDevice %p\n", d);
+    SVK_LOG_FEW(40, "CreateDevice %p\n", d);
     return STATUS_SUCCESS;
 }
 
@@ -599,7 +601,19 @@ static NTSTATUS APIENTRY SvkRestartFromTimeout(const HANDLE hAdapter)
 static NTSTATUS APIENTRY SvkEscape(const HANDLE hAdapter, const DXGKARG_ESCAPE *pArg)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(pArg);
+    if (pArg->pPrivateDriverData && pArg->PrivateDriverDataSize > sizeof(UINT) &&
+        pArg->PrivateDriverDataSize <= 1024 &&
+        *(const UINT *)pArg->pPrivateDriverData == SVK_ESCAPE_LOG) {
+        char line[512];
+        const char *t = (const char *)pArg->pPrivateDriverData + sizeof(UINT);
+        UINT n = pArg->PrivateDriverDataSize - sizeof(UINT);
+        if (n > sizeof(line) - 1)
+            n = sizeof(line) - 1;
+        RtlCopyMemory(line, t, n);
+        line[n] = 0;
+        SVK_LOG("umd%s", line);
+        return STATUS_SUCCESS;
+    }
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -676,6 +690,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DRIVER_INITIALIZATION_DATA d;
     NTSTATUS st;
 
+    {
+        /* breadcrumb for systems without a working debug port: service key value */
+        ULONG mark = 1;
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer, L"SvkDriverEntry",
+                              REG_DWORD, &mark, sizeof(mark));
+    }
     SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
     svk_log_backtrace("DriverEntry");
 
@@ -760,5 +780,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     st = DxgkInitialize(DriverObject, RegistryPath, &d);
     SVK_LOG("DxgkInitialize -> 0x%08x\n", st);
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer, L"SvkDxgkInitialize",
+                          REG_DWORD, &st, sizeof(st));
     return st;
 }

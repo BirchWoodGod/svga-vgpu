@@ -17,7 +17,7 @@ void svk_log_backtrace(const char *what)
     ULONG size = 0;
     PAUX_MODULE_EXTENDED_INFO mods = NULL;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (svk_irql() != PASSIVE_LEVEL)
         return;
     n = RtlCaptureStackBackTrace(1, ARRAYSIZE(frames), frames, NULL);
     if (NT_SUCCESS(AuxKlibInitialize()) &&

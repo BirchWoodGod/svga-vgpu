@@ -151,7 +151,7 @@ NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOC
                 return st;
             }
         }
-        SVK_LOG("CreateAllocation: type %u %ux%u pitch %u size 0x%llx -> %p\n",
+        SVK_LOG_FEW(40, "CreateAllocation: type %u %ux%u pitch %u size 0x%llx -> %p\n",
                 in->Type, in->Width, in->Height, in->Pitch, (ULONGLONG)ai->Size, alloc);
     }
     return STATUS_SUCCESS;

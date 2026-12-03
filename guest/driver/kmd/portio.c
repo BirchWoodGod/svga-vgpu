@@ -54,3 +54,9 @@ void __writecr8(unsigned __int64 v)
 {
     __asm__ __volatile__("mov %0, %%cr8" : : "r"(v) : "memory");
 }
+
+/* write a whole buffer to the debug port with one string instruction */
+void svk_debugcon_write(const char *p, size_t n)
+{
+    __asm__ __volatile__("rep outsb" : "+S"(p), "+c"(n) : "d"((unsigned short)0x402) : "memory");
+}
