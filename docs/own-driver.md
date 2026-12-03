@@ -108,6 +108,13 @@ The test workload is **Chupathingy** (the Halo CE port) running in the Windows V
 - Not yet: resolution changes from the control panel and host-driven resize (needs testing /
   an EDID), hardware cursor, interrupts (fences complete synchronously), Windows 10/11.
 
+**Status 2026-12-03 (branch `own-driver-d3d11`):** on Windows 7 SP1 + all updates +
+KB2670838 (D3D11.1 runtime), `D3D11CreateDeviceAndSwapChain` succeeds at **feature level 11_0
+on our UMD**; d3d11test runs its whole sequence (states, resources, RTV, VS/PS, clear, draw,
+present, copy, map) into logging stubs, so nothing is drawn yet. KMD: command buffers, object
+tables and a DX context self-test work against vmvga. The DDI call sequence of the triangle is
+in "Bring-up findings" below; implementing those calls is the next step.
+
 **M2 – KMD 3D plumbing.** What the VGPU10 (DX) command set needs on vmvga: real fences
 (`SVGA_CMD_FENCE` + IRQ), command buffers (`SVGA_REG_COMMAND_LOW/HIGH`), guest-backed objects
 (MOBs, `SVGA_CAP_GBOBJECTS`), allocations backed by guest memory, DX context ids, an
@@ -262,6 +269,36 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
    until a full-screen `BLIT_GMRFB_TO_SCREEN` arrives; `SVGA_CMD_UPDATE` doesn't end it.
 6. `DxgkDdiSubmitCommand` runs at DISPATCH_LEVEL on Windows 7 (logged), and
    `DxgkCbSynchronizeExecution` works from there.
+
+### Updated Windows 7 and the D3D11 user-mode driver (2026-12-03)
+
+7. **Driver key:** dxgkrnl 6.1.7601.24513 (2019 rollups) reads `UserModeDriverName` from the
+   device's driver key (`DpiGetAdapterInfo`); missing there means STATUS_OBJECT_NAME_NOT_FOUND and
+   Code 43. The INF now writes the values to the driver key and the video key.
+8. **ACPI:** the same dxgkrnl enumerates the adapter's ACPI children
+   (`IOCTL_ACPI_ENUM_CHILDREN`, immediate only). vmvga patch 0018 describes the adapter like real
+   hardware (`_DOD` + child `DD01`, `_ADR` 0x100) and the driver reports `AcpiUid` 0x100.
+9. **UMD names:** `UserModeDriverName` needs one entry per API generation (D3D9, D3D10,
+   D3D10.1/11). Windows 7's runtimes open the UMD with the `_7` DDI versions (D3D11 interface
+   0xB000B), so `GetSupportedVersions` must list D3D10_0_7, D3D10_1_7 and D3D11_0_7.
+10. **FL 11 cap:** the runtime refuses feature level 11_0 unless the shader caps have
+    `D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X`
+    (DXGI_ERROR_DRIVER_INTERNAL_ERROR otherwise).
+11. **vmvga command buffers** are ignored while `SVGA_REG_ENABLE` is 0 (the KMD enables the device
+    before its first command buffer).
+12. With the Platform Update, DWM opens our UMD through D3D11 too, so a new `svgaum.dll` replaces the
+    old one only after a reboot.
+13. Method for all of these: log the caller chain as module+offset (kernel and user mode), look
+    the offsets up in Microsoft's public symbols, and break on return values with QEMU's gdbstub
+    (`work/vgpu-driver/vm/debug-start.sh`; symbols and binaries stay in the git-ignored cache).
+
+**DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
+CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
+and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,
+CreateVertexShader, CreatePixelShader, CreateResource (vertex buffer); per frame
+SetRenderTargets, SetViewports, ClearRenderTargetView, IaSetTopology, VsSetShader, PsSetShader,
+Draw, DXGI Present; then ResourceCopy + StagingResourceMap/Unmap for the readback. Each maps to
+one or two SVGA3D DX commands (`svga3d_dx.h`).
 
 ## Open questions
 
