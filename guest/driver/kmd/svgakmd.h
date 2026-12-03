@@ -33,6 +33,29 @@ extern BOOLEAN g_svk_debugcon;
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
 
+/*
+ * Locks usable from any IRQL: some DDIs (SetVidPnSourceAddress, the
+ * interrupt-synchronized ones) may run above DISPATCH_LEVEL, where
+ * KeAcquireSpinLock is not allowed. Holders raise to HIGH_LEVEL so an
+ * interrupt on the same CPU can never spin on a lock its thread holds.
+ * Keep the critical sections short.
+ */
+static __inline KIRQL svk_lock(PKSPIN_LOCK l)
+{
+    KIRQL old = KeGetCurrentIrql();
+    if (old < HIGH_LEVEL)
+        KeRaiseIrql(HIGH_LEVEL, &old);
+    KeAcquireSpinLockAtDpcLevel(l);
+    return old;
+}
+
+static __inline void svk_unlock(PKSPIN_LOCK l, KIRQL old)
+{
+    KeReleaseSpinLockFromDpcLevel(l);
+    if (old < HIGH_LEVEL)
+        KeLowerIrql(old);
+}
+
 /* ------------------------------------------------------------------ */
 /* Our allocation description (allocation private driver data)         */
 /* ------------------------------------------------------------------ */

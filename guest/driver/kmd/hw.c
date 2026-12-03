@@ -16,20 +16,20 @@ ULONG svk_reg_read(SVK_ADAPTER *a, ULONG index)
 {
     KIRQL irql;
     ULONG v;
-    KeAcquireSpinLock(&a->RegLock, &irql);
+    irql = svk_lock(&a->RegLock);
     WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), index);
     v = READ_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT));
-    KeReleaseSpinLock(&a->RegLock, irql);
+    svk_unlock(&a->RegLock, irql);
     return v;
 }
 
 void svk_reg_write(SVK_ADAPTER *a, ULONG index, ULONG value)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&a->RegLock, &irql);
+    irql = svk_lock(&a->RegLock);
     WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), index);
     WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT), value);
-    KeReleaseSpinLock(&a->RegLock, irql);
+    svk_unlock(&a->RegLock, irql);
 }
 
 /* ------------------------------------------------------------------ */
@@ -45,7 +45,7 @@ void svk_fifo_sync(SVK_ADAPTER *a)
     ULONG spins = 0;
     svk_reg_write(a, SVGA_REG_SYNC, 1);
     while (svk_reg_read(a, SVGA_REG_BUSY) != 0) {
-        if (++spins > 10000000) {
+        if (++spins > 1000000) {
             SVK_LOG("fifo_sync: device stays busy, giving up\n");
             break;
         }
@@ -81,7 +81,7 @@ void svk_fifo_write_cmd(SVK_ADAPTER *a, const ULONG *words, ULONG count)
         return;
     }
 
-    KeAcquireSpinLock(&a->FifoLock, &irql);
+    irql = svk_lock(&a->FifoLock);
     while (fifo_free_bytes(a) < count * 4)
         svk_fifo_sync(a);
 
@@ -97,7 +97,7 @@ void svk_fifo_write_cmd(SVK_ADAPTER *a, const ULONG *words, ULONG count)
     KeMemoryBarrier();
     a->Fifo[SVGA_FIFO_NEXT_CMD] = next;
     KeMemoryBarrier();
-    KeReleaseSpinLock(&a->FifoLock, irql);
+    svk_unlock(&a->FifoLock, irql);
 
     /* Kick the device so it processes the FIFO now (we don't wait here). */
     svk_reg_write(a, SVGA_REG_SYNC, 1);

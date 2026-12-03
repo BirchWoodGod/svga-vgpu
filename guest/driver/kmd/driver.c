@@ -537,9 +537,9 @@ static NTSTATUS APIENTRY SvkResetFromTimeout(const HANDLE hAdapter)
     SVK_ADAPTER *a = hAdapter;
     KIRQL irql;
     SVK_LOG("ResetFromTimeout\n");
-    KeAcquireSpinLock(&a->PendingLock, &irql);
+    irql = svk_lock(&a->PendingLock);
     a->PendingCount = 0;
-    KeReleaseSpinLock(&a->PendingLock, irql);
+    svk_unlock(&a->PendingLock, irql);
     return STATUS_SUCCESS;
 }
 

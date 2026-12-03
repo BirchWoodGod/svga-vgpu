@@ -131,21 +131,29 @@ NTSTATUS APIENTRY SvkPatch(const HANDLE hAdapter, const DXGKARG_PATCH *pArg)
         SVK_LOG("Patch: submission of %u bytes too large\n", bytes);
         bytes = 0;
     }
-    KeAcquireSpinLock(&a->PendingLock, &irql);
+    irql = svk_lock(&a->PendingLock);
     if (a->PendingCount >= SVK_MAX_PENDING) {
-        KeReleaseSpinLock(&a->PendingLock, irql);
+        svk_unlock(&a->PendingLock, irql);
         SVK_LOG("Patch: pending ring full (fence %u)\n", pArg->SubmissionFenceId);
         return STATUS_SUCCESS;
     }
     p = &a->Pending[(a->PendingHead + a->PendingCount) % SVK_MAX_PENDING];
+    svk_unlock(&a->PendingLock, irql);
+
+    /*
+     * Fill the slot outside the lock (the scheduler calls Patch and
+     * SubmitCommand for our one node from one thread, so nobody else
+     * produces records), then publish it.
+     */
     p->FenceId = pArg->SubmissionFenceId;
     p->Bytes = bytes;
     if (bytes) {
         RtlCopyMemory(p->Data, buf + start, bytes);
         resolve(p->Data, bytes, pArg->pAllocationList, pArg->AllocationListSize);
     }
+    irql = svk_lock(&a->PendingLock);
     a->PendingCount++;
-    KeReleaseSpinLock(&a->PendingLock, irql);
+    svk_unlock(&a->PendingLock, irql);
     return STATUS_SUCCESS;
 }
 
@@ -246,20 +254,20 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
         /* Run every pending record up to and including this fence. */
         for (;;) {
             SVK_PENDING *p = NULL;
-            KeAcquireSpinLock(&a->PendingLock, &irql);
+            irql = svk_lock(&a->PendingLock);
             if (a->PendingCount) {
                 p = &a->Pending[a->PendingHead];
                 if ((INT)(p->FenceId - pArg->SubmissionFenceId) > 0)
                     p = NULL;
             }
-            KeReleaseSpinLock(&a->PendingLock, irql);
+            svk_unlock(&a->PendingLock, irql);
             if (p == NULL)
                 break;
             svk_execute(a, p->Data, p->Bytes);
-            KeAcquireSpinLock(&a->PendingLock, &irql);
+            irql = svk_lock(&a->PendingLock);
             a->PendingHead = (a->PendingHead + 1) % SVK_MAX_PENDING;
             a->PendingCount--;
-            KeReleaseSpinLock(&a->PendingLock, irql);
+            svk_unlock(&a->PendingLock, irql);
         }
     }
     /* Paging buffers already ran in BuildPagingBuffer. */

@@ -1,5 +1,5 @@
 /*
- * x86 port I/O for clang-cl. The WDK's READ_PORT_* / WRITE_PORT_* macros
+ * x86 port I/O and CR8 access for clang-cl. The WDK's READ_PORT_* / WRITE_PORT_* macros
  * expand to the MSVC intrinsics __inbyte/__outdword/...; clang declares but
  * does not implement them, so they are provided here with inline assembly.
  * SPDX-License-Identifier: MIT
@@ -40,4 +40,17 @@ void __outword(unsigned short port, unsigned short v)
 void __outdword(unsigned short port, unsigned long v)
 {
     __asm__ __volatile__("outl %k0, %w1" : : "a"(v), "Nd"(port));
+}
+
+/* CR8 = task priority register = IRQL on x64 (used by KeRaiseIrql/KeLowerIrql). */
+unsigned __int64 __readcr8(void)
+{
+    unsigned __int64 v;
+    __asm__ __volatile__("mov %%cr8, %0" : "=r"(v));
+    return v;
+}
+
+void __writecr8(unsigned __int64 v)
+{
+    __asm__ __volatile__("mov %0, %%cr8" : : "r"(v) : "memory");
 }
