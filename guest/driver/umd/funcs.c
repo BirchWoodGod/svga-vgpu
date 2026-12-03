@@ -22,14 +22,3 @@ int svu_is_size_slot(size_t s)
            s == SLOT(pfnCalcPrivateUnorderedAccessViewSize);
 }
 
-void svu_device_funcs(SVU_DEVICE *dev, D3D11DDI_DEVICEFUNCS *f)
-{
-    (void)dev;
-    (void)f;
-}
-
-void svu_dxgi_funcs(SVU_DEVICE *dev, DXGI1_1_DDI_BASE_FUNCTIONS *f)
-{
-    (void)dev;
-    (void)f;
-}

@@ -5,4 +5,5 @@
  */
 #include "umd.c"
 #include "funcs.c"
+#include "dx.c"
 #include "crt.c"

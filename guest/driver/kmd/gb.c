@@ -12,7 +12,7 @@
 #include "svga3d_reg.h"
 
 #define SVK_CB_COUNT 8
-#define SVK_CB_SIZE  (64 * 1024)        /* header + commands per buffer */
+#define SVK_CB_SIZE  (288 * 1024)       /* header + commands per buffer */
 
 /* object table capacities (ids are below these) */
 #define SVK_MAX_MOBS      4096
@@ -58,7 +58,7 @@ void svk_free_contig(PVOID va)
 NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset)
 {
     SVGACBHeader *h;
-    KIRQL irql;
+    KIRQL irql, cbIrql;
     ULONG spins;
     NTSTATUS st = STATUS_SUCCESS;
 
@@ -67,7 +67,8 @@ NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid,
     if (bytes == 0 || bytes > SVK_CB_SIZE - sizeof(SVGACBHeader) || (bytes & 3))
         return STATUS_INVALID_PARAMETER;
 
-    ExAcquireFastMutex(&a->CbMutex);
+    /* callers run at PASSIVE (allocation, context set-up) or DISPATCH (SubmitCommand) */
+    KeAcquireSpinLock(&a->CbLock, &cbIrql);
     h = (SVGACBHeader *)a->CbVa;
     RtlZeroMemory(h, sizeof(*h));
     RtlCopyMemory((PUCHAR)a->CbVa + sizeof(SVGACBHeader), cmds, bytes);
@@ -105,7 +106,7 @@ NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid,
             *errOffset = h->errorOffset;
         st = STATUS_UNSUCCESSFUL;
     }
-    ExReleaseFastMutex(&a->CbMutex);
+    KeReleaseSpinLock(&a->CbLock, cbIrql);
     return st;
 }
 
@@ -162,7 +163,7 @@ NTSTATUS svk_gb_init(SVK_ADAPTER *a)
         SVK_LOG("gb: device has no DX path (caps 0x%08x): 2D only\n", a->Caps);
         return STATUS_NOT_SUPPORTED;
     }
-    ExInitializeFastMutex(&a->CbMutex);
+    KeInitializeSpinLock(&a->CbLock);
     /* vmvga ignores command buffers (other than device-context ones) while the
        device is disabled; StartDevice runs before the first mode set. */
     svk_reg_write(a, SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);

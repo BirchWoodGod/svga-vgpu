@@ -29,6 +29,7 @@ static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG inde
         s->Bpp = alloc->Info.Bpp;
         s->Width = alloc->Info.Width;
         s->Height = alloc->Info.Height;
+        s->Rgba = alloc->Info.Rgba;
     }
 }
 
@@ -122,6 +123,14 @@ static void resolve(UCHAR *data, ULONG bytes, const DXGK_ALLOCATIONLIST *list, U
         SVK_CMD_HDR *h = (SVK_CMD_HDR *)(data + off);
         if (h->Size < sizeof(SVK_CMD_HDR) || off + h->Size > bytes)
             break;
+        if (h->Op == SVK_OP_DXSTREAM) {
+            SVK_DXSTREAM_HDR *s = (SVK_DXSTREAM_HDR *)h;
+            SVK_DXREF *refs = (SVK_DXREF *)(s + 1);
+            ULONG i;
+            for (i = 0; i < s->NumRefs && i < n; i++)
+                if (list[i].SegmentId)
+                    refs[i].Address = (ULONGLONG)list[i].PhysicalAddress.QuadPart;
+        }
         if (h->Op == SVK_OP_BLT || h->Op == SVK_OP_COLORFILL) {
             SVK_CMD_BLT *c = (SVK_CMD_BLT *)h;
             if (h->Op == SVK_OP_BLT)
@@ -253,7 +262,15 @@ static void exec_rect(SVK_ADAPTER *a, const SVK_CMD_BLT *c, RECT d)
             PUCHAR src = surf_ptr(a, &c->Src, d.left + dx, d.top + dy + y);
             if (src == NULL || src + (SIZE_T)w * 4 > a->Vram + a->VramSize)
                 return;
-            RtlMoveMemory(dst, src, (SIZE_T)w * 4);
+            if (c->Src.Rgba == c->Dst.Rgba) {
+                RtlMoveMemory(dst, src, (SIZE_T)w * 4);
+            } else {
+                LONG x;
+                for (x = 0; x < w; x++) {
+                    ULONG v = ((PULONG)src)[x];
+                    ((PULONG)dst)[x] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
+                }
+            }
         } else {
             LONG x;
             for (x = 0; x < w; x++)
@@ -274,6 +291,9 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
             break;
         switch (h->Op) {
         case SVK_OP_NOP:
+            break;
+        case SVK_OP_DXSTREAM:
+            svk_execute_dx(a, (const SVK_DXSTREAM_HDR *)h);
             break;
         case SVK_OP_BLT:
         case SVK_OP_COLORFILL: {

@@ -42,7 +42,7 @@ cflags=(
     -D_AMD64_ -DAMD64 -D_WIN64 -D_KERNEL_MODE
     -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
     -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1 ${KMD_DEFS:-}
-    /I"$here/include/svga" -imsvc "$ci/km/crt" -imsvc "$ci/km" -imsvc "$ci/wshared" -imsvc "$ci/sshared"
+    /I"$here/include" /I"$here/include/svga" -imsvc "$ci/km/crt" -imsvc "$ci/km" -imsvc "$ci/wshared" -imsvc "$ci/sshared"
 )
 objs=()
 for src in "$here"/kmd/*.c; do
@@ -73,7 +73,8 @@ ucflags=(
     -Wno-cast-function-type-mismatch -Wno-cast-function-type
     -D_AMD64_ -DAMD64 -D_WIN64 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
     -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
-    -DD3D10DDI_MINOR_HEADER_VERSION=2 -DD3D11DDI_MINOR_HEADER_VERSION=2
+    -DD3D10DDI_MINOR_HEADER_VERSION=2 -DD3D11DDI_MINOR_HEADER_VERSION=2 -DD3D_UMD_INTERFACE_VERSION=0x2003
+    /I"$here/include" /I"$here/include/svga"
     -imsvc "$uci/wum" -imsvc "$uci/wshared" -imsvc "$uci/sum" -imsvc "$uci/sshared" -imsvc "$ci/km/crt"
 )
 uobjs=()

@@ -138,6 +138,7 @@ static SIZE_T APIENTRY calc_private_size(void)
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE hDevice)
 {
     svu_log("DestroyDevice %p\n", hDevice.pDrvPrivate);
+    svu_flush(hDevice.pDrvPrivate);
 }
 
 static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *pArg)
@@ -166,6 +167,8 @@ static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CR
     }
     f->pfnDestroyDevice = destroy_device;
     svu_device_funcs(dev, f);
+    if (FAILED(svu_device_init(dev)))
+        return E_FAIL;
 
     fill_stubs(pArg->DXGIBaseDDI.pDXGIDDIBaseFunctions2, sizeof(DXGI1_1_DDI_BASE_FUNCTIONS),
                g_dxgi_stub_ptrs, 32);

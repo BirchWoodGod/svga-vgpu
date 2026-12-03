@@ -6,6 +6,7 @@
  * dispmprt.h DDIs). SPDX-License-Identifier: MIT
  */
 #include "svgakmd.h"
+#include "svga3d_reg.h"
 #include <acpiioct.h>
 #include <stdarg.h>
 #include <ntstrsafe.h>
@@ -476,6 +477,8 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
     SVK_DEVICE *d = ExAllocatePoolWithTag(NonPagedPool, sizeof(*d), SVK_POOL_TAG);
     if (d == NULL)
         return STATUS_NO_MEMORY;
+    RtlZeroMemory(d, sizeof(*d));
+    d->Magic = SVK_DEVICE_MAGIC;
     d->Adapter = hAdapter;
     d->hDevice = pArg->hDevice;
     pArg->hDevice = d;
@@ -483,8 +486,8 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
         pArg->pInfo->DmaBufferSize = SVK_DMA_BUFFER_SIZE;
         pArg->pInfo->DmaBufferSegmentSet = 0;
         pArg->pInfo->DmaBufferPrivateDataSize = 0;
-        pArg->pInfo->AllocationListSize = 16;
-        pArg->pInfo->PatchLocationListSize = 64;
+        pArg->pInfo->AllocationListSize = 64;
+        pArg->pInfo->PatchLocationListSize = 1024;
     }
     SVK_LOG("CreateDevice %p\n", d);
     return STATUS_SUCCESS;
@@ -492,6 +495,13 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
 
 static NTSTATUS APIENTRY SvkDestroyDevice(const HANDLE hDevice)
 {
+    SVK_DEVICE *dev = hDevice;
+    if (dev->DxContext && dev->DxContext->Device == dev) {
+        /* the implicit context's DX context (see SvkRenderDx) */
+        svk_dx_destroy_context(dev->Adapter, dev->DxContext);
+        ExFreePoolWithTag(dev->DxContext, SVK_POOL_TAG);
+        dev->DxContext = NULL;
+    }
     ExFreePoolWithTag(hDevice, SVK_POOL_TAG);
     return STATUS_SUCCESS;
 }
@@ -501,19 +511,33 @@ static NTSTATUS APIENTRY SvkCreateContext(const HANDLE hDevice, DXGKARG_CREATECO
     SVK_CONTEXT *c = ExAllocatePoolWithTag(NonPagedPool, sizeof(*c), SVK_POOL_TAG);
     if (c == NULL)
         return STATUS_NO_MEMORY;
+    RtlZeroMemory(c, sizeof(*c));
+    SVK_LOG("CreateContext device %p node %u flags 0x%x gb %u\n", hDevice, pArg->NodeOrdinal,
+            pArg->Flags.Value, ((SVK_DEVICE *)hDevice)->Adapter->GbReady);
+    c->Magic = SVK_CONTEXT_MAGIC;
     c->Device = hDevice;
     c->NodeOrdinal = pArg->NodeOrdinal;
+    c->Cid = SVGA3D_INVALID_ID;
+    /* Contexts from the D3D runtime (not the system/GDI one) get a DX context. */
+    if (!pArg->Flags.SystemContext && c->Device->Adapter->GbReady &&
+        NT_SUCCESS(svk_dx_create_context(c->Device->Adapter, c)) && c->Device->DxContext == NULL)
+        c->Device->DxContext = c;
     pArg->hContext = c;
     pArg->ContextInfo.DmaBufferSize = SVK_DMA_BUFFER_SIZE;
     pArg->ContextInfo.DmaBufferSegmentSet = 0;
     pArg->ContextInfo.DmaBufferPrivateDataSize = 0;
-    pArg->ContextInfo.AllocationListSize = 16;
-    pArg->ContextInfo.PatchLocationListSize = 64;
+    pArg->ContextInfo.AllocationListSize = 64;
+    pArg->ContextInfo.PatchLocationListSize = 1024;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY SvkDestroyContext(const HANDLE hContext)
 {
+    SVK_CONTEXT *c = hContext;
+    if (c->Device->DxContext == c)
+        c->Device->DxContext = NULL;
+    if (c->Cid != SVGA3D_INVALID_ID)
+        svk_dx_destroy_context(c->Device->Adapter, c);
     ExFreePoolWithTag(hContext, SVK_POOL_TAG);
     return STATUS_SUCCESS;
 }
@@ -712,7 +736,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     d.DxgkDdiDestroyDevice = SvkDestroyDevice;
     d.DxgkDdiOpenAllocation = SvkOpenAllocation;
     d.DxgkDdiCloseAllocation = SvkCloseAllocation;
-    d.DxgkDdiRender = SvkRender;
+    d.DxgkDdiRender = SvkRenderDx;
     d.DxgkDdiPresent = SvkPresent;
 
     d.DxgkDdiUpdateOverlay = SvkUpdateOverlay;

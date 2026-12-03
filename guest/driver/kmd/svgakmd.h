@@ -64,28 +64,7 @@ static __inline void svk_unlock(PKSPIN_LOCK l, KIRQL old)
 /* Our allocation description (allocation private driver data)         */
 /* ------------------------------------------------------------------ */
 
-typedef enum _SVK_ALLOC_TYPE {
-    SVK_ALLOC_PRIMARY = 1, /* D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE */
-    SVK_ALLOC_SHADOW  = 2, /* D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE */
-    SVK_ALLOC_STAGING = 3, /* D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE */
-    SVK_ALLOC_GENERIC = 4, /* from our UMD (later milestones) */
-} SVK_ALLOC_TYPE;
-
-/* Passed between GetStandardAllocationDriverData and CreateAllocation. */
-typedef struct _SVK_ALLOC_INFO {
-    ULONG Magic;          /* SVK_ALLOC_MAGIC */
-    ULONG Type;           /* SVK_ALLOC_TYPE */
-    ULONG Width;
-    ULONG Height;
-    ULONG Pitch;          /* bytes per line */
-    ULONG Bpp;            /* bits per pixel */
-    D3DDDIFORMAT Format;
-    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId;
-    D3DDDI_RATIONAL RefreshRate;
-    ULONG Size;           /* bytes */
-} SVK_ALLOC_INFO;
-
-#define SVK_ALLOC_MAGIC 0x53564b41 /* 'SVKA' */
+#include "svk_proto.h"   /* SVK_ALLOC_INFO, UMD stream commands */
 
 /* The driver's allocation object (DXGK_ALLOCATIONINFO.hAllocation). */
 typedef struct _SVK_ALLOCATION {
@@ -93,6 +72,10 @@ typedef struct _SVK_ALLOCATION {
     /* Last known segment placement (from SetVidPnSourceAddress/patching). */
     UINT SegmentId;
     PHYSICAL_ADDRESS SegmentAddress;
+    /* GENERIC: the guest-backed surface and the MOB over its VRAM */
+    ULONG Sid;
+    ULONG MobId;
+    ULONGLONG BoundAddress;      /* VRAM address the MOB covers now, 0 = none */
 } SVK_ALLOCATION;
 
 /* ------------------------------------------------------------------ */
@@ -110,7 +93,10 @@ enum {
     SVK_OP_NOP = 0x53560000,
     SVK_OP_BLT,
     SVK_OP_COLORFILL,
+    SVK_OP_DXSTREAM,     /* from DxgkDdiRender: SVK_DXSTREAM_HDR + SVGA3D commands */
 };
+
+
 
 typedef struct _SVK_SURF_REF {
     ULONGLONG Address;    /* filled in by DxgkDdiPatch: segment address */
@@ -119,12 +105,26 @@ typedef struct _SVK_SURF_REF {
     ULONG Bpp;
     ULONG Width;
     ULONG Height;
+    ULONG Rgba;           /* 1 = R8G8B8A8 layout (D3D back buffers), 0 = B8G8R8A8 */
 } SVK_SURF_REF;
 
 typedef struct _SVK_CMD_HDR {
     ULONG Op;
     ULONG Size;           /* bytes, including this header */
 } SVK_CMD_HDR;
+
+/* DMA buffer content made by DxgkDdiRender from a UMD command buffer */
+typedef struct _SVK_DXREF {
+    SVK_ALLOCATION *Alloc;
+    ULONGLONG Address;           /* segment address (Render: last known, Patch: actual) */
+} SVK_DXREF;
+
+typedef struct _SVK_DXSTREAM_HDR {
+    SVK_CMD_HDR Hdr;             /* Op = SVK_OP_DXSTREAM, Size = everything */
+    PVOID Context;               /* SVK_CONTEXT* */
+    ULONG NumRefs;               /* SVK_DXREF[NumRefs], in allocation-list order */
+    ULONG CmdBytes;              /* then the SVGA3D commands */
+} SVK_DXSTREAM_HDR;
 
 typedef struct _SVK_CMD_BLT {
     SVK_CMD_HDR Hdr;
@@ -142,7 +142,7 @@ typedef struct _SVK_CMD_BLT {
  * allocations did not move, so the mapping is remembered per buffer.
  */
 #define SVK_MAX_DMABUFS 256
-#define SVK_DMA_BUFFER_SIZE (64 * 1024)
+#define SVK_DMA_BUFFER_SIZE (256 * 1024)
 #define SVK_MAX_CMD_BYTES 4096
 
 typedef struct _SVK_DMABUF {
@@ -213,21 +213,37 @@ typedef struct _SVK_ADAPTER {
 
     /* 3D object model (gb.c) */
     BOOLEAN GbReady;
-    FAST_MUTEX CbMutex;
+    KSPIN_LOCK CbLock;
     PVOID CbVa;                  /* one command buffer (header + commands) */
     PHYSICAL_ADDRESS CbPa;
     ULONGLONG CbSeq;
     PVOID OTable[8];             /* object tables by SVGAOTableType */
+    volatile LONG NextSid;
+    volatile LONG NextMobId;
+    volatile LONG NextCid;
 } SVK_ADAPTER;
 
+#define SVK_DEVICE_MAGIC  0x44564b53   /* 'SKVD' */
+#define SVK_CONTEXT_MAGIC 0x43564b53   /* 'SKVC' */
+
+typedef struct _SVK_CONTEXT SVK_CONTEXT;
+
 typedef struct _SVK_DEVICE {
+    ULONG Magic;                 /* SVK_DEVICE_MAGIC */
     SVK_ADAPTER *Adapter;
     HANDLE hDevice;
+    SVK_CONTEXT *DxContext;      /* the device's context with a DX context id */
 } SVK_DEVICE;
 
 typedef struct _SVK_CONTEXT {
+    ULONG Magic;                 /* SVK_CONTEXT_MAGIC */
     SVK_DEVICE *Device;
     UINT NodeOrdinal;
+    ULONG Cid;                   /* DX context id, SVGA3D_INVALID_ID = none */
+    PVOID CoTable[12];           /* SVGA_COTABLE_* backing (contiguous) */
+    ULONG CoTableMob[12];
+    PVOID CtxMob;                /* SVGADXContextMobFormat */
+    ULONG CtxMobId;
 } SVK_CONTEXT;
 
 /* Segment ids (1-based in DXGK). */
@@ -255,6 +271,14 @@ PVOID svk_alloc_contig(SIZE_T size, PHYSICAL_ADDRESS *pa);
 void svk_free_contig(PVOID va);
 NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset);
 NTSTATUS svk_gb_init(SVK_ADAPTER *a);
+
+/* dx.c */
+NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
+void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
+NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
+void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
+void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
+NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg);
 void svk_gb_shutdown(SVK_ADAPTER *a);
 
 /* ------------------------------------------------------------------ */

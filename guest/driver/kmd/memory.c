@@ -63,7 +63,8 @@ NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
         info.Height = p->Height;
         info.Format = p->Format;
         info.SourceId = p->VidPnSourceId;
-        info.RefreshRate = p->RefreshRate;
+        info.RefreshNum = p->RefreshRate.Numerator;
+        info.RefreshDen = p->RefreshRate.Denominator;
         break;
     }
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE: {
@@ -107,7 +108,6 @@ NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
 NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOCATION *pArg)
 {
     UINT i;
-    UNREFERENCED_PARAMETER(hAdapter);
 
     for (i = 0; i < pArg->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *ai = &pArg->pAllocationInfo[i];
@@ -143,6 +143,14 @@ NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOC
             /* The scan-out surface must not move while it is visible. */
             ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_MAXIMUM;
         }
+        if (in->Type == SVK_ALLOC_GENERIC) {
+            NTSTATUS st = svk_dx_define_surface(hAdapter, alloc);
+            if (!NT_SUCCESS(st)) {
+                ExFreePoolWithTag(alloc, SVK_POOL_TAG);
+                ai->hAllocation = NULL;
+                return st;
+            }
+        }
         SVK_LOG("CreateAllocation: type %u %ux%u pitch %u size 0x%llx -> %p\n",
                 in->Type, in->Width, in->Height, in->Pitch, (ULONGLONG)ai->Size, alloc);
     }
@@ -152,10 +160,14 @@ NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOC
 NTSTATUS APIENTRY SvkDestroyAllocation(const HANDLE hAdapter, const DXGKARG_DESTROYALLOCATION *pArg)
 {
     UINT i;
-    UNREFERENCED_PARAMETER(hAdapter);
-    for (i = 0; i < pArg->NumAllocations; i++)
-        if (pArg->pAllocationList[i])
-            ExFreePoolWithTag(pArg->pAllocationList[i], SVK_POOL_TAG);
+    for (i = 0; i < pArg->NumAllocations; i++) {
+        SVK_ALLOCATION *alloc = pArg->pAllocationList[i];
+        if (alloc == NULL)
+            continue;
+        if (alloc->Info.Type == SVK_ALLOC_GENERIC)
+            svk_dx_destroy_surface(hAdapter, alloc);
+        ExFreePoolWithTag(alloc, SVK_POOL_TAG);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -168,7 +180,8 @@ NTSTATUS APIENTRY SvkDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEA
     pArg->Format = alloc->Info.Format;
     pArg->MultisampleMethod.NumSamples = 0;
     pArg->MultisampleMethod.NumQualityLevels = 0;
-    pArg->RefreshRate = alloc->Info.RefreshRate;
+    pArg->RefreshRate.Numerator = alloc->Info.RefreshNum;
+    pArg->RefreshRate.Denominator = alloc->Info.RefreshDen;
     pArg->PrivateDriverFormatAttribute = 0;
     return STATUS_SUCCESS;
 }
