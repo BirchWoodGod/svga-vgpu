@@ -29,12 +29,17 @@ typedef struct _SVU_RESOURCE {
     BOOL InRing;                 /* constant buffer: current contents live in the device's CB ring */
     struct _SVU_RESOURCE *RingChunk;
     UINT RingOff;
+    UCHAR *DbgCopy;              /* dbg-srvdump: last constant buffer contents written */
+    UINT InitNzSrc, InitNzMem;
+    UINT RefGen, RefIdx;
+    UINT Class;                  /* leak check: live-count class (svu_timing_report) */         /* ref_sid: its allocation-list slot in submission RefGen */   /* dbg-srvdump: nonzero bytes of subresource 0 in the initial data / after the copy */
 } SVU_RESOURCE;
 
 #define SVU_CBRING_SIZE (128 * 1024)   /* per chunk */
 
 static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
 static void update_image(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, const D3D10_DDI_BOX *box);
+static int dbg_srvdump_on(void);
 
 /* dynamic buffers at least this big are mapped through a write-watched shadow */
 #define SVU_SHADOW_MIN (256 * 1024)
@@ -42,6 +47,7 @@ static void update_image(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, const D3D10_D
 typedef struct _SVU_VIEW {
     UINT Id;                     /* cotable id: keep first (input layouts and states read it) */
     SVU_RESOURCE *Res;
+    UINT Format, Dim, Mip0, Mips, Slice0, Slices;   /* as created (logging) */
 } SVU_VIEW;
 
 typedef struct _SVU_SHADER {
@@ -117,6 +123,19 @@ static __inline LONGLONG svu_now(void)
 }
 #define SVU_TIMED(slot, call) svu_timed_end((slot), svu_now(), (call))
 
+static volatile LONG g_live_res;   /* resources with an allocation (leak check) */
+static volatile LONG g_live_class[8]; /* vb-immutable vb ib cb tex rt/ds staging other */
+static UINT res_class(UINT dim, UINT bind, UINT usage)
+{
+    if (usage == D3D10_DDI_USAGE_STAGING) return 6;
+    if (bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) return 5;
+    if (dim != D3D10DDIRESOURCE_BUFFER) return 4;
+    if (bind & D3D10_DDI_BIND_CONSTANT_BUFFER) return 3;
+    if (bind & D3D10_DDI_BIND_INDEX_BUFFER) return 2;
+    if (bind & D3D10_DDI_BIND_VERTEX_BUFFER) return usage == D3D10_DDI_USAGE_IMMUTABLE ? 0 : 1;
+    return 7;
+}
+
 static void svu_timing_report(void)
 {
     LARGE_INTEGER f;
@@ -137,6 +156,9 @@ static void svu_timing_report(void)
         if (g_cbn[i])
             len += wsprintfA(line + len, " %s %lu ms/%lu", g_cbt_name[i], (ULONG)(g_cbt[i] * 1000 / f.QuadPart),
                              (ULONG)g_cbn[i]);
+    len += wsprintfA(line + len, " live %ld (vbi %ld vb %ld ib %ld cb %ld tex %ld rt %ld stg %ld other %ld)", g_live_res,
+                     g_live_class[0], g_live_class[1], g_live_class[2], g_live_class[3], g_live_class[4],
+                     g_live_class[5], g_live_class[6], g_live_class[7]);
     line[len++] = '\n';
     line[len] = 0;
     svu_log("%s", line);
@@ -250,6 +272,7 @@ void svu_flush(SVU_DEVICE *d)
     d->PatchList = r.pNewPatchLocationList;
     d->PatchSize = r.NewPatchLocationListSize;
     d->CmdUsed = d->AllocUsed = d->PatchUsed = 0;
+    d->AllocGen++;
     d->CbAdvance = TRUE;
 }
 
@@ -277,13 +300,20 @@ static void ref_sid(SVU_DEVICE *d, UINT32 *field, SVU_RESOURCE *r, BOOL write)
     *field = SVGA3D_INVALID_ID;
     if (r == NULL)
         return;
-    for (i = 0; i < d->AllocUsed; i++)
-        if (d->AllocList[i].hAllocation == r->hAlloc)
-            break;
-    if (i == d->AllocUsed) {
-        d->AllocList[i].hAllocation = r->hAlloc;
-        d->AllocList[i].Value = 0;
-        d->AllocUsed++;
+    /* the resource remembers its slot in this submission's allocation list
+       instead of searching the list for every reference) */
+    i = r->RefIdx;
+    if (r->RefGen != d->AllocGen || i >= d->AllocUsed || d->AllocList[i].hAllocation != r->hAlloc) {
+        for (i = 0; i < d->AllocUsed; i++)
+            if (d->AllocList[i].hAllocation == r->hAlloc)
+                break;
+        if (i == d->AllocUsed) {
+            d->AllocList[i].hAllocation = r->hAlloc;
+            d->AllocList[i].Value = 0;
+            d->AllocUsed++;
+        }
+        r->RefGen = d->AllocGen;
+        r->RefIdx = i;
     }
     if (write)
         d->AllocList[i].WriteOperation = 1;
@@ -583,6 +613,9 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
         return;
     }
     r->hAlloc = ai.hAllocation;
+    InterlockedIncrement(&g_live_res);
+    r->Class = res_class(a->ResourceDimension, a->BindFlags, a->Usage);
+    InterlockedIncrement(&g_live_class[r->Class]);
     if (a->ResourceDimension == D3D10DDIRESOURCE_BUFFER && a->Usage == D3D10_DDI_USAGE_DYNAMIC &&
         r->Info.Size >= SVU_SHADOW_MIN) {
         r->Shadow = VirtualAlloc(NULL, r->Info.Size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
@@ -611,6 +644,18 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
                         CopyMemory((UCHAR *)lk.pData + off + z * slice + y * pitch, src + z * ss + y * sp, pitch);
                     }
                 }
+            }
+            if (dbg_srvdump_on() && a->ResourceDimension != D3D10DDIRESOURCE_BUFFER && a->pInitialDataUP[0].pSysMem) {
+                UINT pitch, slice, rows, depth, i, off0 = sub_layout(r, 0, &pitch, &slice, &rows, &depth);
+                const UCHAR *m = (const UCHAR *)lk.pData + off0, *src0 = a->pInitialDataUP[0].pSysMem;
+                UINT sp = a->pInitialDataUP[0].SysMemPitch ? a->pInitialDataUP[0].SysMemPitch : pitch, y;
+                for (i = 0; i < slice; i++)
+                    r->InitNzMem += m[i] != 0;
+                for (y = 0; y < rows; y++)
+                    for (i = 0; i < pitch; i++)
+                        r->InitNzSrc += src0[y * sp + i] != 0;
+                svu_log("init a%x fmt %u %ux%u: nz src %u mem %u of %u (pData %p pitch %u sp %u)\n", r->hAlloc,
+                        a->Format, w, h, r->InitNzSrc, r->InitNzMem, slice, lk.pData, pitch, sp);
             }
             ul.NumAllocations = 1;
             ul.phAllocations = &r->hAlloc;
@@ -643,12 +688,18 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
         VirtualFree(r->Shadow, 0, MEM_RELEASE);
         r->Shadow = NULL;
     }
+    if (r->DbgCopy) {
+        HeapFree(GetProcessHeap(), 0, r->DbgCopy);
+        r->DbgCopy = NULL;
+    }
     if (r->hAlloc == 0)
         return;
     ZeroMemory(&de, sizeof(de));
     de.NumAllocations = 1;
     de.HandleList = &r->hAlloc;
     d->KT->pfnDeallocateCb(d->hRTDevice.handle, &de);
+    InterlockedDecrement(&g_live_res);
+    InterlockedDecrement(&g_live_class[r->Class & 7]);
     r->hAlloc = 0;
 }
 
@@ -913,6 +964,13 @@ static void APIENTRY update_subresource_up(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESO
                     r->Usage, r->Dimension, r->Info.Width, sub, box ? (int)box->left : -1, box ? (int)box->top : -1,
                     box ? (int)box->right : -1, box ? (int)box->bottom : -1);
     }
+    if ((r->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) && dbg_srvdump_on() &&
+        (box == NULL || (box->left == 0 && (UINT)box->right >= r->Info.Width))) {
+        if (r->DbgCopy == NULL)
+            r->DbgCopy = HeapAlloc(GetProcessHeap(), 0, r->Info.Width);
+        if (r->DbgCopy)
+            CopyMemory(r->DbgCopy, data, r->Info.Width);
+    }
     if ((r->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) &&
         (box == NULL || (box->left == 0 && (UINT)box->right >= r->Info.Width)) && cb_update_ring(d, r, data))
         return;
@@ -1037,6 +1095,8 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATES
             a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize);
     c = cmd(d, SVGA_3D_CMD_DX_DEFINE_SHADERRESOURCE_VIEW, sizeof(*c));
     c->shaderResourceViewId = v->Id;
+    v->Format = a->Format;
+    v->Dim = a->ResourceDimension;
     ref_sid(d, &c->sid, v->Res, FALSE);
     c->format = svga_format(a->Format, &bpp, &rgba);
     c->resourceDimension = a->ResourceDimension;
@@ -1068,13 +1128,21 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATES
         c->desc.tex.arraySize = a->Tex2D.ArraySize;
         break;
     }
+    v->Mip0 = c->desc.tex.mostDetailedMip;
+    v->Mips = c->desc.tex.mipLevels;
+    v->Slice0 = c->desc.tex.firstArraySlice;
+    v->Slices = c->desc.tex.arraySize;
 }
 
 static void APIENTRY destroy_srv(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADERRESOURCEVIEW hView)
 {
     SVU_VIEW *v = hView.pDrvPrivate;
     SVGA3dCmdDXDestroyShaderResourceView *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DESTROY_SHADERRESOURCE_VIEW, sizeof(*c));
+    UINT i;
     c->shaderResourceViewId = v->Id;
+    for (i = 0; i < 16; i++)
+        if (DEV(hDev)->PsSrv[i] == v)
+            DEV(hDev)->PsSrv[i] = NULL;
     id_free(DEV(hDev), SVU_ID_SRV, v->Id);
 }
 
@@ -1346,6 +1414,8 @@ static void set_shader(SVU_DEVICE *d, D3D10DDI_HSHADER h, UINT type)
     SVGA3dCmdDXSetShader *c = cmd(d, SVGA_3D_CMD_DX_SET_SHADER, sizeof(*c));
     c->shaderId = h.pDrvPrivate ? ((SVU_SHADER *)h.pDrvPrivate)->Id : SVGA3D_INVALID_ID;
     c->type = type;
+    if (type - SVGA3D_SHADERTYPE_VS < 3)
+        d->CurShader[type - SVGA3D_SHADERTYPE_VS] = c->shaderId;
 }
 
 static void APIENTRY vs_set_shader(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADER h) { set_shader(DEV(hDev), h, SVGA3D_SHADERTYPE_VS); }
@@ -1676,8 +1746,11 @@ static void set_srvs(SVU_DEVICE *d, UINT type, UINT start, UINT n, const D3D10DD
     c->startView = start;
     c->type = type;
     ids = (UINT *)(c + 1);
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
         ids[i] = state_id(v[i].pDrvPrivate);
+        if (type == SVGA3D_SHADERTYPE_PS && start + i < 16)
+            d->PsSrv[start + i] = v[i].pDrvPrivate;
+    }
 }
 
 static void APIENTRY vs_set_srvs(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *v) { set_srvs(DEV(h), SVGA3D_SHADERTYPE_VS, s, n, v); }
@@ -1691,8 +1764,11 @@ static void set_samplers(SVU_DEVICE *d, UINT type, UINT start, UINT n, const D3D
     c->startSampler = start;
     c->type = type;
     ids = (UINT *)(c + 1);
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
         ids[i] = state_id(v[i].pDrvPrivate);
+        if (type == SVGA3D_SHADERTYPE_PS && start + i < 16)
+            d->PsSampler[start + i] = ids[i];
+    }
 }
 
 static void APIENTRY vs_set_samplers(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HSAMPLER *v) { set_samplers(DEV(h), SVGA3D_SHADERTYPE_VS, s, n, v); }
@@ -1791,11 +1867,262 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY h, VO
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Texture debugging (finding 33): dbg-white, dbg-srvdump              */
+/* ------------------------------------------------------------------ */
+
+static int g_srvdump = -1, g_white = -1;
+static DWORD g_white_t0, g_dump_t0;
+static int g_white_phase = -1;
+static UINT g_dumped;
+
+static int dbg_srvdump_on(void)
+{
+    if (g_srvdump < 0)
+        g_srvdump = dbg_flag("srvdump");
+    return g_srvdump > 0;
+}
+
+/* a 4x4 white texture (2D, cube or 3D) and a view of it, for dbg-white */
+static SVU_VIEW *white_view(SVU_DEVICE *d, UINT dim)
+{
+    UINT k = dim == D3D10DDIRESOURCE_TEXTURECUBE ? 1 : dim == D3D10DDIRESOURCE_TEXTURE3D ? 2 : 0;
+    static UINT32 texels[4 * 4 * 4];
+    D3D10DDI_MIPINFO mi;
+    D3D10_DDIARG_SUBRESOURCE_UP init[6];
+    D3D11DDIARG_CREATERESOURCE cr;
+    D3D11DDIARG_CREATESHADERRESOURCEVIEW sv;
+    D3D10DDI_HRESOURCE hr;
+    D3D10DDI_HRTRESOURCE hrt;
+    D3D10DDI_HSHADERRESOURCEVIEW hv;
+    D3D10DDI_HRTSHADERRESOURCEVIEW hvrt;
+    SVU_RESOURCE *r;
+    SVU_VIEW *v;
+    UINT i;
+
+    if (d->White[k])
+        return d->White[k];
+    r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, SVU_OBJECT_SIZE);
+    v = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, SVU_OBJECT_SIZE);
+    if (r == NULL || v == NULL)
+        return NULL;
+    for (i = 0; i < ARRAYSIZE(texels); i++)
+        texels[i] = 0xffffffff;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.TexelWidth = mi.TexelHeight = 4;
+    mi.TexelDepth = k == 2 ? 4 : 1;
+    mi.PhysicalWidth = mi.PhysicalHeight = 4;
+    mi.PhysicalDepth = mi.TexelDepth;
+    for (i = 0; i < 6; i++) {
+        init[i].pSysMem = texels;
+        init[i].SysMemPitch = 16;
+        init[i].SysMemSlicePitch = 64;
+    }
+    ZeroMemory(&cr, sizeof(cr));
+    cr.pMipInfoList = &mi;
+    cr.pInitialDataUP = init;
+    cr.ResourceDimension = k == 1 ? D3D10DDIRESOURCE_TEXTURECUBE : k == 2 ? D3D10DDIRESOURCE_TEXTURE3D
+                                                                       : D3D10DDIRESOURCE_TEXTURE2D;
+    cr.Usage = D3D10_DDI_USAGE_DEFAULT;
+    cr.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    cr.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cr.SampleDesc.Count = 1;
+    cr.MipLevels = 1;
+    cr.ArraySize = k == 1 ? 6 : 1;
+    hr.pDrvPrivate = r;
+    hrt.handle = NULL;
+    create_resource((D3D10DDI_HDEVICE){ d }, &cr, hr, hrt);
+    if (r->hAlloc == 0)
+        return NULL;
+    ZeroMemory(&sv, sizeof(sv));
+    sv.hDrvResource = hr;
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ResourceDimension = cr.ResourceDimension;
+    if (k == 1) {
+        sv.TexCube.MipLevels = 1;
+        sv.TexCube.NumCubes = 1;
+    } else if (k == 2) {
+        sv.Tex3D.MipLevels = 1;
+    } else {
+        sv.Tex2D.MipLevels = 1;
+        sv.Tex2D.ArraySize = 1;
+    }
+    hv.pDrvPrivate = v;
+    hvrt.handle = NULL;
+    create_srv((D3D10DDI_HDEVICE){ d }, &sv, hv, hvrt);
+    d->White[k] = v;
+    svu_log("dbg-white: white texture dim %u view %u\n", cr.ResourceDimension, v->Id);
+    return v;
+}
+
+static void set_one_srv(SVU_DEVICE *d, UINT slot, UINT id)
+{
+    SVGA3dCmdDXSetShaderResources *c = cmd(d, SVGA_3D_CMD_DX_SET_SHADER_RESOURCES, sizeof(*c) + sizeof(UINT));
+    c->startView = slot;
+    c->type = SVGA3D_SHADERTYPE_PS;
+    *(UINT *)(c + 1) = id;
+}
+
+/* 1 if this draw is the RGBA DEST_COLOR*src multiply pass (finding 32) */
+static int is_mul_pass(void)
+{
+    return g_cur_blend < SVU_ID_MAX && g_blend_mul[g_cur_blend] == 2;
+}
+
+static const char *fourcc_hex(const UCHAR *p, UINT n, char *buf)
+{
+    UINT i, len = 0;
+    for (i = 0; i < n; i++)
+        len += (UINT)wsprintfA(buf + len, "%02x", p[i]);
+    buf[len] = 0;
+    return buf;
+}
+
+/* checksum + nonzero count of one subresource of an allocation as the guest sees it now */
+static BOOL sub_stats(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, UINT *sum, UINT *nz, UCHAR first[16], HANDLE file)
+{
+    D3DDDICB_LOCK lk;
+    D3DDDICB_UNLOCK ul;
+    UINT off, pitch, slice, rows, depth, size, i, s = 0, z = 0;
+    const UCHAR *p;
+    DWORD w;
+    ZeroMemory(&lk, sizeof(lk));
+    lk.hAllocation = r->hAlloc;
+    if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
+        return FALSE;
+    off = sub_layout(r, sub, &pitch, &slice, &rows, &depth);
+    size = slice * depth;
+    p = (const UCHAR *)lk.pData + off;
+    for (i = 0; i < size; i++) {
+        s = s * 31 + p[i];
+        z += p[i] != 0;
+    }
+    CopyMemory(first, p, size < 16 ? size : 16);
+    if (file != INVALID_HANDLE_VALUE) {
+        UINT hdr[8] = { r->Format, mip_dim(r->Info.Width, sub % r->Mips), mip_dim(r->Info.Height, sub % r->Mips),
+                        pitch, rows, depth, size, sub };
+        WriteFile(file, hdr, sizeof(hdr), &w, NULL);
+        WriteFile(file, p, size, &w, NULL);
+    }
+    ul.NumAllocations = 1;
+    ul.phAllocations = &r->hAlloc;
+    d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
+    *sum = s;
+    *nz = z;
+    return TRUE;
+}
+
+/*
+ * dbg-srvdump: for the first few multiply-pass draws 20 s after the map
+ * starts, log the pixel stage's views/samplers/constant buffer and each
+ * view's top mip before and after a READBACK_GB_SURFACE (guest copy vs the
+ * host's copy), raw data in C:\svgadrv\logs\srv-<n>-<slot>.bin.
+ */
+static void srv_dump(SVU_DEVICE *d)
+{
+    UINT slot, n = g_dumped++;
+    char hex[40], hex2[40];
+    svu_log("srvdump %u: vs %u ps %u blend %u\n", n, d->CurShader[0], d->CurShader[1], g_cur_blend);
+    for (slot = 0; slot < 8; slot++) {
+        SVU_VIEW *v = d->PsSrv[slot];
+        SVU_RESOURCE *r = v ? v->Res : NULL;
+        UINT sum0 = 0, nz0 = 0, sum1 = 0, nz1 = 0, sub;
+        UCHAR f0[16] = { 0 }, f1[16] = { 0 };
+        char path[64];
+        HANDLE f;
+        if (v == NULL)
+            continue;
+        svu_log("  t%u: view %u fmt %u dim %u mips %u+%u slices %u+%u sampler %u | res a%x fmt %u %ux%ux%u mips %u layers %u usage %u size %u\n",
+                slot, v->Id, v->Format, v->Dim, v->Mip0, v->Mips, v->Slice0, v->Slices, d->PsSampler[slot],
+                r ? r->hAlloc : 0, r ? r->Format : 0, r ? r->Info.Width : 0, r ? r->Info.Height : 0,
+                r ? r->Info.Depth : 0, r ? r->Mips : 0, r ? r->Layers : 0, r ? r->Usage : 0, r ? r->Info.Size : 0);
+        if (r == NULL || r->hAlloc == 0 || r->Dimension == D3D10DDIRESOURCE_BUFFER)
+            continue;
+        sub = v->Mip0 < r->Mips ? v->Mip0 : 0;
+        svu_flush(d);
+        sub_stats(d, r, sub, &sum0, &nz0, f0, INVALID_HANDLE_VALUE);
+        {
+            SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
+            ref_sid(d, &rb->sid, r, TRUE);
+        }
+        svu_flush(d);
+        wsprintfA(path, "C:\\svgadrv\\logs\\srv-%u-%u.bin", n, slot);
+        f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        sub_stats(d, r, sub, &sum1, &nz1, f1, f);
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        svu_log("    init nz src %u mem %u\n", r->InitNzSrc, r->InitNzMem);
+        svu_log("    sub %u guest sum %08x nz %u [%s] | host sum %08x nz %u [%s]\n", sub, sum0, nz0,
+                fourcc_hex(f0, 16, hex), sum1, nz1, fourcc_hex(f1, 16, hex2));
+    }
+    for (slot = 0; slot < 4; slot++) {
+        SVU_RESOURCE *cb = d->BoundCb[1][slot];
+        UINT i;
+        if (cb == NULL)
+            continue;
+        svu_log("  cb%u: width %u ring %u off %u copy %u\n", slot, cb->Info.Width, cb->InRing, cb->RingOff,
+                cb->DbgCopy != NULL);
+        for (i = 0; cb->DbgCopy && i < cb->Info.Width / 16 && i < 48; i++) {
+            const float *x = (const float *)(cb->DbgCopy + i * 16);
+            svu_log("    [%u] %d %d %d %d (x1000)\n", i, (int)(x[0] * 1000), (int)(x[1] * 1000), (int)(x[2] * 1000),
+                    (int)(x[3] * 1000));
+        }
+    }
+}
+
+/* before a draw: returns a mask of PS slots replaced by white views (restore after the draw) */
+static UINT dbg_pre_draw(SVU_DEVICE *d)
+{
+    UINT mask = 0, slot;
+    if (g_white < 0)
+        g_white = dbg_flag("white");
+    if ((g_white <= 0 && !dbg_srvdump_on()) || !is_mul_pass())
+        return 0;
+    if (dbg_srvdump_on()) {
+        if (g_dump_t0 == 0)
+            g_dump_t0 = GetTickCount();
+        if (GetTickCount() - g_dump_t0 > 20000 && g_dumped < 3)
+            srv_dump(d);
+    }
+    if (g_white > 0) {
+        int phase;
+        if (g_white_t0 == 0)
+            g_white_t0 = GetTickCount();
+        /* 0: nothing, 1-4: slot 0-3 white, 5: slots 0-3 white; 8 s each */
+        phase = (int)(((GetTickCount() - g_white_t0) / 8000) % 6);
+        if (phase != g_white_phase) {
+            g_white_phase = phase;
+            svu_log("dbg-white phase %d at %lu\n", phase, GetTickCount());
+        }
+        for (slot = 0; slot < 4; slot++) {
+            SVU_VIEW *v = d->PsSrv[slot], *w;
+            if (!(phase == 5 || phase == (int)slot + 1) || v == NULL)
+                continue;
+            w = white_view(d, v->Dim);
+            if (w == NULL)
+                continue;
+            set_one_srv(d, slot, w->Id);
+            mask |= 1u << slot;
+        }
+    }
+    return mask;
+}
+
+static void dbg_post_draw(SVU_DEVICE *d, UINT mask)
+{
+    UINT slot;
+    for (slot = 0; mask; slot++, mask >>= 1)
+        if (mask & 1)
+            set_one_srv(d, slot, state_id(d->PsSrv[slot]));
+}
+
 static void APIENTRY draw(D3D10DDI_HDEVICE hDev, UINT count, UINT start)
 {
+    UINT m = dbg_pre_draw(DEV(hDev));
     SVGA3dCmdDXDraw *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW, sizeof(*c));
     c->vertexCount = count;
     c->startVertexLocation = start;
+    dbg_post_draw(DEV(hDev), m);
 }
 
 /*
@@ -1828,16 +2155,19 @@ void svu_bisect_present(void)
 static void APIENTRY draw_indexed(D3D10DDI_HDEVICE hDev, UINT count, UINT start, INT base)
 {
     SVGA3dCmdDXDrawIndexed *c;
+    UINT m;
     if (g_bisect > 0 && g_frame_draws++ >= g_bisect_k)
         return;
     if (g_nomul < 0)
         g_nomul = dbg_flag("nomul") ? 1 : dbg_flag("nomul2") ? 2 : dbg_flag("nomul3") ? 3 : 0;
     if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && (g_nomul == 3 ? g_blend_mul[g_cur_blend] == 3 : g_blend_mul[g_cur_blend] >= (g_nomul == 2 ? 2 : 1)))
         return;
+    m = dbg_pre_draw(DEV(hDev));
     c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED, sizeof(*c));
     c->indexCount = count;
     c->startIndexLocation = start;
     c->baseVertexLocation = base;
+    dbg_post_draw(DEV(hDev), m);
 }
 
 static void APIENTRY draw_instanced(D3D10DDI_HDEVICE hDev, UINT count, UINT instances, UINT start, UINT startInst)
@@ -1852,12 +2182,14 @@ static void APIENTRY draw_instanced(D3D10DDI_HDEVICE hDev, UINT count, UINT inst
 static void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE hDev, UINT count, UINT instances, UINT start,
                                             INT base, UINT startInst)
 {
+    UINT m = dbg_pre_draw(DEV(hDev));
     SVGA3dCmdDXDrawIndexedInstanced *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED_INSTANCED, sizeof(*c));
     c->indexCountPerInstance = count;
     c->instanceCount = instances;
     c->startIndexLocation = start;
     c->baseVertexLocation = base;
     c->startInstanceLocation = startInst;
+    dbg_post_draw(DEV(hDev), m);
 }
 
 static void APIENTRY flush(D3D10DDI_HDEVICE hDev)

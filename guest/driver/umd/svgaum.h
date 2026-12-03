@@ -38,6 +38,7 @@ typedef struct _SVU_DEVICE {
     UINT CmdSize, CmdUsed;
     D3DDDI_ALLOCATIONLIST *AllocList;
     UINT AllocSize, AllocUsed;
+    UINT AllocGen;               /* bumped per submission (ref_sid's cache) */
     D3DDDI_PATCHLOCATIONLIST *PatchList;
     UINT PatchSize, PatchUsed;
     UINT NextViewId, NextShaderId;      /* unused (ids come from Ids[]) */
@@ -50,6 +51,11 @@ typedef struct _SVU_DEVICE {
     BOOL CbRingFailed;
     BOOL CbAdvance;              /* a submission happened: start a fresh chunk */
     void *BoundCb[3][16];        /* SVU_RESOURCE bound per VS/PS/GS slot */
+    /* bound pixel-stage state, for the dbg-white / dbg-srvdump switches */
+    void *PsSrv[16];             /* SVU_VIEW */
+    UINT PsSampler[16];
+    UINT CurShader[3];           /* VS, PS, GS shader ids */
+    void *White[3];              /* SVU_VIEW: white 2D, cube, 3D textures (dbg-white) */
 } SVU_DEVICE;
 
 void svu_log(const char *fmt, ...);

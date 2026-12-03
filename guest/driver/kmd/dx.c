@@ -43,6 +43,14 @@ static NTSTATUS run(SVK_ADAPTER *a, SVK_CMDBUF *c, ULONG cid)
     return st;
 }
 
+/* rendering: queue without waiting (gb.c) */
+static void run_async(SVK_ADAPTER *a, SVK_CMDBUF *c, ULONG cid)
+{
+    if (c->Used)
+        svk_cb_submit_ex(a, c->Buf, c->Used, cid, NULL, a->CbSync);
+    c->Used = 0;
+}
+
 static void free_mobid(SVK_ADAPTER *a, ULONG id)
 {
     svk_id_put(a, a->MobMap, SVK_ID_MAX_MOBS, id);
@@ -98,7 +106,11 @@ NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
     d->size.height = alloc->Info.Height ? alloc->Info.Height : 1;
     d->size.depth = alloc->Info.Depth ? alloc->Info.Depth : 1;
     d->arraySize = alloc->Info.ArraySize > 1 ? alloc->Info.ArraySize : 0;
-    st = run(a, &c, SVGA3D_INVALID_ID);
+    /* queued, not waited for: commands that use the surface come after it in
+       the device's in-order queue (Chupathingy makes and frees ~10 a frame) */
+    run_async(a, &c, SVGA3D_INVALID_ID);
+    InterlockedIncrement(&a->LiveSurfaces);
+    st = STATUS_SUCCESS;
     if (!NT_SUCCESS(st))
         SVK_LOG_FEW(200, "dx: surface sid %u fmt %u %ux%ux%u mips %u array %u ms %u flags 0x%llx size 0x%x FAILED 0x%x\n",
                     alloc->Sid, alloc->Info.SvgaFormat, alloc->Info.Width, alloc->Info.Height, alloc->Info.Depth,
@@ -120,7 +132,8 @@ void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc)
     ((SVGA3dCmdDestroyGBSurface *)put(&c, SVGA_3D_CMD_DESTROY_GB_SURFACE, sizeof(SVGA3dCmdDestroyGBSurface)))->sid = alloc->Sid;
     if (alloc->BoundAddress)
         ((SVGA3dCmdDestroyGBMob *)put(&c, SVGA_3D_CMD_DESTROY_GB_MOB, sizeof(SVGA3dCmdDestroyGBMob)))->mobid = alloc->MobId;
-    run(a, &c, SVGA3D_INVALID_ID);
+    run_async(a, &c, SVGA3D_INVALID_ID);  /* after every queued use of it */
+    InterlockedDecrement(&a->LiveSurfaces);
     svk_id_put(a, a->SidMap, SVK_ID_MAX_SURFACES, alloc->Sid);
     free_mobid(a, alloc->MobId);
     alloc->Sid = alloc->MobId = 0;
@@ -390,9 +403,9 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
         if (refs[i].Alloc && refs[i].Alloc->Info.Type == SVK_ALLOC_GENERIC)
             bind_surface(&c, refs[i].Alloc, refs[i].Address);
         if (c.Used > c.Cap - 128)
-            run(a, &c, SVGA3D_INVALID_ID);
+            run_async(a, &c, SVGA3D_INVALID_ID);
     }
-    run(a, &c, SVGA3D_INVALID_ID);
+    run_async(a, &c, SVGA3D_INVALID_ID);
 
     /* 2. the stream: device commands in runs, private ones handled here */
     off = start = 0;
@@ -403,7 +416,7 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
             break;
         if (ch->id >= SVK_UCMD_BASE && ch->id < SVK_UCMD_BASE + 0x100) {
             if (off > start) {
-                st = svk_cb_submit(a, cmds + start, off - start, ctx->Cid, NULL);
+                st = svk_cb_submit_ex(a, cmds + start, off - start, ctx->Cid, NULL, a->CbSync);
                 if (!NT_SUCCESS(st))
                     SVK_LOG_FIRST(20, "dx: stream run failed 0x%x\n", st);
             }
@@ -415,7 +428,7 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
     }
     if (h->CmdBytes > start) {
         ULONG err = 0;
-        st = svk_cb_submit(a, cmds + start, h->CmdBytes - start, ctx->Cid, &err);
+        st = svk_cb_submit_ex(a, cmds + start, h->CmdBytes - start, ctx->Cid, &err, a->CbSync);
         if (!NT_SUCCESS(st)) {
             const SVGA3dCmdHeader *bad = (const SVGA3dCmdHeader *)(cmds + start + err);
             SVK_LOG_FIRST(20, "dx: stream failed 0x%x at +%u (cmd %u)\n", st, err,

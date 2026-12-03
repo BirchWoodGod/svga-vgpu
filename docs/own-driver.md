@@ -394,6 +394,37 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     BC3 1024x256 textures filled by UpdateSubresourceUP are the first suspects), e.g. by binding a
     known white SRV per slot.
 
+33. **Black a10 map: not the driver (solved).** `dbg-srvdump` (finding 31's switches; logs the pixel
+    stage's views, samplers and cb0 for the first RGBA multiply draws and reads each view's top mip back
+    before and after a `READBACK_GB_SURFACE`) showed every texture of that pass zero in guest memory *and*
+    on the host, and `dbg-white` (binds a white 4x4 2D/cube/3D texture per slot, cycling the slots every
+    8 s) lit the scene. The initial data the runtime handed `CreateResource` was already zero (361 of
+    367 textures). Cause in Chupathingy: `bg_texture_levels_create` (d3d8_bgfx.inl) makes a mipmapped
+    texture from a zeroed DDS and fills the levels with `bgfx_update_texture_*`; bgfx's D3D11 backend
+    makes a texture created with data `D3D11_USAGE_IMMUTABLE` unless `BGFX_TEXTURE_BLIT_DST`, and the
+    runtime drops `UpdateSubresource` on immutable resources, so the map's bitmaps stayed zero (this
+    hits the d3d11 renderer on any GPU, not only ours). Fix: `BGFX_TEXTURE_BLIT_DST` there (Chupathingy
+    branch `birchwood-bgfx-d3d11-texture-update`, local). Tested with a two-byte patch of the 0.9.2b
+    exe (`chupa/shim/patch_texdefault.py`: Usage DEFAULT in TextureD3D11::create): a10 draws textured.
+    BC3 pitch/box handling, SRV mip ranges and sampler translation were fine.
+34. **Command buffers in flight (KMD).** Until now every command buffer was waited for in
+    `SubmitCommand` (one buffer, spinning at DISPATCH_LEVEL), 25-35% of wall time. vmvga copies a
+    buffer's commands when it is submitted and runs its queue (up to 32 per context) in order on its
+    own thread, writing `status` into our header last. Now: a ring of 24 buffers; rendering buffers
+    are queued without waiting and request `SVGA_IRQFLAG_COMMAND_BUFFER`; the DMA buffer's scheduler
+    fence rides on its last command buffer and is reported from the ISR's DPC when the device
+    finishes it (also polled on each submission and by a 1 ms backup timer). Set-up paths still
+    wait (shader upload, contexts); surface define/destroy are queued too (later commands that use a
+    surface come after it in the in-order queue). The KMD drains the ring before CPU work on memory
+    the device may still use: paging transfers/fills, the present blit, preemption, StopDevice.
+35. **Allocation list lookups (UMD):** `ref_sid` searched the submission's allocation list for every
+    resource reference; a resource now caches its slot per submission.
+36. **Chupathingy runs out of surface ids after ~2-3 minutes (open):** live resources grow ~150/s on
+    a10 (UMD counter `live` in the timing line, KMD `surfaces` in `cb timing`) until vmvga's 32768
+    surface ids (`SVGA3D_MAX_SURFACE_IDS`) are used up, then `AllocateCb` fails
+    (D3DERR_OUTOFVIDEOMEMORY) and the device is removed. VidMm paging also grows with the count
+    (tens of thousands of transfers) and the frame rate falls with it.
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,

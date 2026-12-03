@@ -153,6 +153,8 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
 
     svk_build_mode_list(a);
     svk_gb_init(a);            /* 3D/DX object model; failure leaves 2D working */
+    if (a->GbReady)
+        svk_cb_timer_start(a);
     a->SourceVisible = TRUE;
     a->Started = TRUE;
     *NumberOfVideoPresentSources = 1;
@@ -181,6 +183,12 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
         KeCancelTimer(&a->VsyncTimer);
         KeFlushQueuedDpcs();
     }
+    svk_cb_drain(a);
+    svk_cb_timer_stop(a);
+    if (a->CbIrq && (a->Caps & SVGA_CAP_IRQMASK))
+        svk_reg_write(a, SVGA_REG_IRQMASK, 0);
+    a->CbIrq = FALSE;
+    KeFlushQueuedDpcs();
     svk_hw_shutdown(a);
     svk_gb_shutdown(a);
     if (a->DmaBufs) {
@@ -284,13 +292,42 @@ static BOOLEAN APIENTRY SvkInterruptRoutine(const PVOID MiniportDeviceContext, U
     if (status == 0)
         return FALSE;
     WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_IRQSTATUS_PORT), status);
+    /* command buffers finished: the DPC reports their fences */
+    a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
     return TRUE;
 }
 
 static VOID APIENTRY SvkDpcRoutine(const PVOID MiniportDeviceContext)
 {
     SVK_ADAPTER *a = MiniportDeviceContext;
+    svk_cb_poll(a, TRUE);
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+}
+
+/* backup for a lost interrupt: poll the command-buffer ring every timer tick */
+static VOID svk_cb_timer_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    SVK_ADAPTER *a = Context;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (a->CbBusy)
+        svk_cb_poll(a, FALSE);
+}
+
+void svk_cb_timer_start(SVK_ADAPTER *a)
+{
+    LARGE_INTEGER due;
+    KeInitializeTimer(&a->CbTimer);
+    KeInitializeDpc(&a->CbDpc, svk_cb_timer_dpc, a);
+    due.QuadPart = -10000;                      /* 1 ms */
+    KeSetTimerEx(&a->CbTimer, due, 1, &a->CbDpc);
+}
+
+void svk_cb_timer_stop(SVK_ADAPTER *a)
+{
+    if (a->CbDpc.DeferredRoutine)
+        KeCancelTimer(&a->CbTimer);
 }
 
 typedef struct _SVK_NOTIFY_CTX {
@@ -310,7 +347,19 @@ static BOOLEAN svk_notify_sync(PVOID Context)
  * GPU had raised an interrupt: DxgkCbNotifyInterrupt must run at the
  * device's interrupt IRQL, which DxgkCbSynchronizeExecution gives us.
  */
+static void complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence, BOOLEAN queueDpc);
+
 void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence)
+{
+    complete_fence(a, fence, preempted, preemptFence, TRUE);
+}
+
+void svk_complete_fence_ex(SVK_ADAPTER *a, UINT fence, BOOLEAN queueDpc)
+{
+    complete_fence(a, fence, FALSE, 0, queueDpc);
+}
+
+static void complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence, BOOLEAN queueDpc)
 {
     SVK_NOTIFY_CTX c;
     BOOLEAN ret = FALSE;
@@ -340,7 +389,8 @@ void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT pree
         if (InterlockedExchange(&once, 1) == 0)
             SVK_LOG("first fence %u completed at IRQL %u\n", fence, (ULONG)svk_irql());
     }
-    a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    if (queueDpc)
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
 /*

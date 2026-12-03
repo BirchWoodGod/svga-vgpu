@@ -311,6 +311,7 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
         case SVK_OP_BLT:
         case SVK_OP_COLORFILL: {
             const SVK_CMD_BLT *c = (const SVK_CMD_BLT *)h;
+            svk_cb_drain(a);         /* the CPU reads/writes what queued commands may still touch */
             const RECT *rects = (const RECT *)(c + 1);
             ULONG i;
             if (sizeof(*c) + c->NumRects * sizeof(RECT) > h->Size)
@@ -332,7 +333,13 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
 NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *pArg)
 {
     SVK_ADAPTER *a = hAdapter;
-    
+
+    if (!a->CbIrq && a->HaveInterrupt && (a->Caps & SVGA_CAP_IRQMASK) && !a->CbSync) {
+        /* first submission: dxgkrnl has connected our interrupt by now */
+        a->CbIrq = TRUE;
+        svk_reg_write(a, SVGA_REG_IRQMASK, SVGA_IRQFLAG_COMMAND_BUFFER | SVGA_IRQFLAG_ERROR);
+        SVK_LOG("command buffers: async, interrupt on completion\n");
+    }
     a->LastSubmittedFence = pArg->SubmissionFenceId;
     svk_tl("submit", pArg->SubmissionFenceId, pArg->Flags.Paging);
     SVK_LOG_FIRST(40, "Submit fence %u paging %u phys 0x%llx range %u-%u\n", pArg->SubmissionFenceId,
@@ -349,15 +356,17 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
             svk_execute(a, va + pArg->DmaBufferSubmissionStartOffset,
                         pArg->DmaBufferSubmissionEndOffset - pArg->DmaBufferSubmissionStartOffset);
     }
-    /* Paging buffers already ran in BuildPagingBuffer. */
-    svk_complete_fence(a, pArg->SubmissionFenceId, FALSE, 0);
+    /* Paging buffers already ran in BuildPagingBuffer. The fence is reported
+       when the device has run this buffer's commands (gb.c). */
+    svk_cb_fence(a, pArg->SubmissionFenceId);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY SvkPreemptCommand(const HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *pArg)
 {
     SVK_ADAPTER *a = hAdapter;
-    /* Everything submitted has already completed. */
+    /* No mid-buffer preemption: let the device finish what is queued. */
+    svk_cb_drain(a);
     svk_complete_fence(a, a->LastCompletedFence, TRUE, pArg->PreemptionFenceId);
     return STATUS_SUCCESS;
 }

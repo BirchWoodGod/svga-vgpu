@@ -232,10 +232,10 @@ static PUCHAR vram_ptr(SVK_ADAPTER *a, LONGLONG segAddr, SIZE_T len)
 }
 
 /*
- * Milestone 1 executes paging operations on the CPU right here, while the
- * memory manager builds the paging buffer. That is safe because our
- * SubmitCommand completes everything synchronously, so no earlier GPU work
- * is still pending; the paging buffer itself only gets a NOP.
+ * Paging operations run on the CPU right here, while the memory manager
+ * builds the paging buffer, after draining the command-buffer ring (gb.c)
+ * so no queued device work still uses the memory; the paging buffer itself
+ * only gets a NOP.
  */
 NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *pArg)
 {
@@ -250,6 +250,7 @@ NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGIN
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
     SVK_LOG_FIRST(40, "Paging op %d\n", (int)pArg->Operation);
+    svk_cb_drain(a);              /* copies below run on the CPU now */
     switch (pArg->Operation) {
     case DXGK_OPERATION_TRANSFER: {
         {

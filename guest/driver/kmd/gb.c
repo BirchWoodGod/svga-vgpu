@@ -11,7 +11,6 @@
 #include "svgakmd.h"
 #include "svga3d_reg.h"
 
-#define SVK_CB_COUNT 8
 #define SVK_CB_SIZE  (288 * 1024)       /* header + commands per buffer */
 
 /* object table capacities (ids are below these) */
@@ -89,73 +88,79 @@ void svk_id_put(SVK_ADAPTER *a, ULONG *map, ULONG max, ULONG id)
 /* ------------------------------------------------------------------ */
 
 /*
- * Submit `bytes` of SVGA3D commands and wait for the device. cid is a DX
- * context id (SVGA3D_INVALID_ID for none). Milestone 2 is synchronous: one
- * buffer at a time, completion polled in the header (vmvga runs command
- * buffers asynchronously and writes `status` last).
+ * Command buffers are a ring of SVK_CB_SLOTS buffers (header + commands
+ * each). vmvga copies the commands when the buffer is submitted, queues it
+ * (at most SVGA_CB_MAX_QUEUED_PER_CONTEXT per context), runs the queue in
+ * order on its own time and writes `status` into our header last.
+ *
+ *   svk_cb_submit(..., wait = TRUE)   submit and spin until done (set-up paths)
+ *   svk_cb_submit(..., wait = FALSE)  submit and return (rendering): the
+ *                                     scheduler fence of the DMA buffer is
+ *                                     attached to its last command buffer
+ *                                     (svk_cb_fence) and reported when the
+ *                                     device finishes it (svk_cb_poll, from
+ *                                     the command-buffer interrupt's DPC,
+ *                                     the next submission or a backup timer).
+ *
+ * Until 2026-12-03 every buffer was waited for in SubmitCommand at
+ * DISPATCH_LEVEL: 25-35% of the guest's wall time (doc finding 34).
  */
-NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset)
+static SVGACBHeader *slot_hdr(SVK_ADAPTER *a, ULONG i)
 {
-    SVGACBHeader *h;
-    KIRQL irql, cbIrql;
+    return (SVGACBHeader *)a->Cb[i].Va;
+}
+
+/* Retire finished buffers from the tail (CbLock held). Returns the newest fence they carried (0: none). */
+static UINT cb_retire(SVK_ADAPTER *a)
+{
+    UINT fence = 0;
+    while (a->CbBusy) {
+        SVK_CBSLOT *t = &a->Cb[a->CbTail];
+        volatile SVGACBHeader *h = slot_hdr(a, a->CbTail);
+        ULONG st = h->status;
+        if (st == SVGA_CB_STATUS_NONE)
+            break;
+        if (st != SVGA_CB_STATUS_COMPLETED)
+            SVK_LOG_FEW(40, "cb %llu: status %u error offset %u len %u (cid %u, async)\n", h->id, st,
+                        h->errorOffset, h->length, h->dxContext);
+        if (t->Fence)
+            fence = t->Fence;
+        t->Fence = 0;
+        a->CbTail = (a->CbTail + 1) % SVK_CB_SLOTS;
+        a->CbBusy--;
+    }
+    return fence;
+}
+
+/* Report a fence that the device finished (CbLock held: fences stay in order). */
+static void cb_signal(SVK_ADAPTER *a, UINT fence, BOOLEAN fromDpc)
+{
+    if (fence == 0)
+        return;
+    svk_complete_fence_ex(a, fence, !fromDpc);
+}
+
+/* Poll the ring (DPC, timer, submissions): report what finished. */
+void svk_cb_poll(SVK_ADAPTER *a, BOOLEAN fromDpc)
+{
+    KIRQL irql;
+    if (a->CbBusy == 0 || a->Cb[0].Va == NULL)
+        return;
+    KeAcquireSpinLock(&a->CbLock, &irql);
+    cb_signal(a, cb_retire(a), fromDpc);
+    KeReleaseSpinLock(&a->CbLock, irql);
+}
+
+/* Spin until slot i is done (CbLock held). */
+static NTSTATUS cb_wait_slot(SVK_ADAPTER *a, ULONG i)
+{
+    volatile SVGACBHeader *h = slot_hdr(a, i);
     ULONG spins;
+    static LONGLONG busy, t_last;
+    static ULONG n;
+    LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
     NTSTATUS st = STATUS_SUCCESS;
-
-    if (a->CbVa == NULL)
-        return STATUS_DEVICE_NOT_READY;
-    if (bytes == 0 || bytes > SVK_CB_SIZE - sizeof(SVGACBHeader) || (bytes & 3))
-        return STATUS_INVALID_PARAMETER;
-
-    /* callers run at PASSIVE (allocation, context set-up) or DISPATCH (SubmitCommand) */
-    KeAcquireSpinLock(&a->CbLock, &cbIrql);
-    h = (SVGACBHeader *)a->CbVa;
-    RtlZeroMemory(h, sizeof(*h));
-    RtlCopyMemory((PUCHAR)a->CbVa + sizeof(SVGACBHeader), cmds, bytes);
-    h->status = SVGA_CB_STATUS_NONE;
-    h->id = ++a->CbSeq;
-    h->flags = SVGA_CB_FLAG_NO_IRQ;
-    h->length = bytes;
-    h->ptr.pa = (ULONGLONG)a->CbPa.QuadPart + sizeof(SVGACBHeader);
-    if (cid != SVGA3D_INVALID_ID) {
-        h->flags |= SVGA_CB_FLAG_DX_CONTEXT;
-        h->dxContext = cid;
-    }
-    KeMemoryBarrier();
-
-    irql = svk_lock(&a->RegLock);
-    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), SVGA_REG_COMMAND_HIGH);
-    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT), (ULONG)((ULONGLONG)a->CbPa.QuadPart >> 32));
-    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), SVGA_REG_COMMAND_LOW);
-    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT),
-                     (ULONG)a->CbPa.QuadPart | SVGA_CB_CONTEXT_0);
-    svk_unlock(&a->RegLock, irql);
-
-    {
-        static LONGLONG busy, t_last;
-        static ULONG n;
-        LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
-        for (spins = 0; h->status == SVGA_CB_STATUS_NONE; spins++) {
-            if (spins > 2000000) {          /* ~2 s */
-                SVK_LOG("cb %llu: no completion\n", h->id);
-                st = STATUS_IO_TIMEOUT;
-                break;
-            }
-            KeStallExecutionProcessor(1);
-        }
-        t1 = KeQueryPerformanceCounter(NULL);
-        busy += t1.QuadPart - t0.QuadPart;
-        n++;
-        if (t_last == 0)
-            t_last = t1.QuadPart;
-        if (t1.QuadPart - t_last > 2 * f.QuadPart) {
-            SVK_LOG("cb timing: %lu buffers, %lu ms waiting in %lu ms\n", n, (ULONG)(busy * 1000 / f.QuadPart),
-                    (ULONG)((t1.QuadPart - t_last) * 1000 / f.QuadPart));
-            busy = 0;
-            n = 0;
-            t_last = t1.QuadPart;
-        }
-    }
-    for (spins = 0; 0 && h->status == SVGA_CB_STATUS_NONE; spins++) {
+    for (spins = 0; h->status == SVGA_CB_STATUS_NONE; spins++) {
         if (spins > 2000000) {          /* ~2 s */
             SVK_LOG("cb %llu: no completion\n", h->id);
             st = STATUS_IO_TIMEOUT;
@@ -163,15 +168,139 @@ NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid,
         }
         KeStallExecutionProcessor(1);
     }
-    if (h->status != SVGA_CB_STATUS_COMPLETED && st == STATUS_SUCCESS) {
-        SVK_LOG("cb %llu: status %u error offset %u len %u (cid %u)\n", h->id, h->status, bytes,
-                h->errorOffset, cid);
-        if (errOffset)
-            *errOffset = h->errorOffset;
-        st = STATUS_UNSUCCESSFUL;
+    t1 = KeQueryPerformanceCounter(NULL);
+    busy += t1.QuadPart - t0.QuadPart;
+    n++;
+    if (t_last == 0)
+        t_last = t1.QuadPart;
+    if (t1.QuadPart - t_last > 2 * f.QuadPart) {
+        SVK_LOG("cb timing: %lu waits, %lu ms waiting in %lu ms (%lu submitted async), %ld surfaces\n", n,
+                (ULONG)(busy * 1000 / f.QuadPart), (ULONG)((t1.QuadPart - t_last) * 1000 / f.QuadPart),
+                a->CbAsyncCount, a->LiveSurfaces);
+        busy = 0;
+        n = 0;
+        a->CbAsyncCount = 0;
+        t_last = t1.QuadPart;
+    }
+    return st;
+}
+
+NTSTATUS svk_cb_submit_ex(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset, BOOLEAN wait)
+{
+    SVGACBHeader *h;
+    KIRQL irql, cbIrql;
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG i;
+    UINT fence;
+
+    if (a->Cb[0].Va == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (bytes == 0 || bytes > SVK_CB_SIZE - sizeof(SVGACBHeader) || (bytes & 3))
+        return STATUS_INVALID_PARAMETER;
+
+    /* callers run at PASSIVE (allocation, context set-up) or DISPATCH (SubmitCommand) */
+    KeAcquireSpinLock(&a->CbLock, &cbIrql);
+    fence = cb_retire(a);
+    if (a->CbBusy == SVK_CB_SLOTS) {
+        /* ring full: wait for the oldest */
+        cb_wait_slot(a, a->CbTail);
+        {
+            UINT f2 = cb_retire(a);
+            if (f2)
+                fence = f2;
+        }
+        if (a->CbBusy == SVK_CB_SLOTS) {
+            /* the device lost it: drop the slot so we don't hang */
+            a->CbTail = (a->CbTail + 1) % SVK_CB_SLOTS;
+            a->CbBusy--;
+        }
+    }
+    cb_signal(a, fence, FALSE);
+    i = a->CbHead;
+    h = slot_hdr(a, i);
+    RtlZeroMemory(h, sizeof(*h));
+    RtlCopyMemory((PUCHAR)h + sizeof(SVGACBHeader), cmds, bytes);
+    h->status = SVGA_CB_STATUS_NONE;
+    h->id = ++a->CbSeq;
+    /* async buffers interrupt on completion (if we have the interrupt) */
+    h->flags = (wait || !a->CbIrq) ? SVGA_CB_FLAG_NO_IRQ : 0;
+    h->length = bytes;
+    h->ptr.pa = (ULONGLONG)a->Cb[i].Pa.QuadPart + sizeof(SVGACBHeader);
+    if (cid != SVGA3D_INVALID_ID) {
+        h->flags |= SVGA_CB_FLAG_DX_CONTEXT;
+        h->dxContext = cid;
+    }
+    a->Cb[i].Fence = 0;
+    a->CbHead = (i + 1) % SVK_CB_SLOTS;
+    a->CbBusy++;
+    KeMemoryBarrier();
+
+    irql = svk_lock(&a->RegLock);
+    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), SVGA_REG_COMMAND_HIGH);
+    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT), (ULONG)((ULONGLONG)a->Cb[i].Pa.QuadPart >> 32));
+    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), SVGA_REG_COMMAND_LOW);
+    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT),
+                     (ULONG)a->Cb[i].Pa.QuadPart | SVGA_CB_CONTEXT_0);
+    svk_unlock(&a->RegLock, irql);
+
+    if (h->status == SVGA_CB_STATUS_QUEUE_FULL)
+        SVK_LOG_FEW(20, "cb %llu: queue full (%lu busy)\n", h->id, a->CbBusy);
+    if (wait) {
+        st = cb_wait_slot(a, i);
+        if (h->status != SVGA_CB_STATUS_COMPLETED && st == STATUS_SUCCESS) {
+            SVK_LOG("cb %llu: status %u error offset %u len %u (cid %u)\n", h->id, h->status, h->errorOffset,
+                    bytes, cid);
+            if (errOffset)
+                *errOffset = h->errorOffset;
+            st = STATUS_UNSUCCESSFUL;
+        }
+        /* the device runs the queue in order: everything before it is done too */
+        cb_signal(a, cb_retire(a), FALSE);
+    } else {
+        a->CbAsyncCount++;
     }
     KeReleaseSpinLock(&a->CbLock, cbIrql);
     return st;
+}
+
+NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset)
+{
+    return svk_cb_submit_ex(a, cmds, bytes, cid, errOffset, TRUE);
+}
+
+/*
+ * The DMA buffer with scheduler fence `fence` has been handed to the device:
+ * report it now if nothing is in flight, else when the newest buffer is done.
+ */
+void svk_cb_fence(SVK_ADAPTER *a, UINT fence)
+{
+    KIRQL irql;
+    if (a->Cb[0].Va == NULL) {
+        svk_complete_fence(a, fence, FALSE, 0);
+        return;
+    }
+    KeAcquireSpinLock(&a->CbLock, &irql);
+    cb_signal(a, cb_retire(a), FALSE);
+    if (a->CbBusy == 0)
+        svk_complete_fence(a, fence, FALSE, 0);
+    else
+        a->Cb[(a->CbHead + SVK_CB_SLOTS - 1) % SVK_CB_SLOTS].Fence = fence;
+    KeReleaseSpinLock(&a->CbLock, irql);
+}
+
+/* Wait until the device has run everything submitted (CPU access to what it uses: blits, paging, preemption). */
+void svk_cb_drain(SVK_ADAPTER *a)
+{
+    KIRQL irql;
+    if (a->Cb[0].Va == NULL || a->CbBusy == 0)
+        return;
+    KeAcquireSpinLock(&a->CbLock, &irql);
+    while (a->CbBusy) {
+        if (!NT_SUCCESS(cb_wait_slot(a, (a->CbHead + SVK_CB_SLOTS - 1) % SVK_CB_SLOTS)))
+            break;
+        cb_signal(a, cb_retire(a), FALSE);
+    }
+    KeReleaseSpinLock(&a->CbLock, irql);
 }
 
 /* Append one SVGA3D command (id + body) to a small command stream. */
@@ -235,9 +364,15 @@ NTSTATUS svk_gb_init(SVK_ADAPTER *a)
     /* vmvga ignores command buffers (other than device-context ones) while the
        device is disabled; StartDevice runs before the first mode set. */
     svk_reg_write(a, SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);
-    a->CbVa = svk_alloc_contig(SVK_CB_SIZE, &a->CbPa);
-    if (a->CbVa == NULL)
-        return STATUS_NO_MEMORY;
+    {
+        ULONG i;
+        for (i = 0; i < SVK_CB_SLOTS; i++) {
+            a->Cb[i].Va = svk_alloc_contig(SVK_CB_SIZE, &a->Cb[i].Pa);
+            if (a->Cb[i].Va == NULL)
+                return STATUS_NO_MEMORY;
+        }
+        a->CbHead = a->CbTail = a->CbBusy = 0;
+    }
 
     RtlZeroMemory(&c, sizeof(c));
     st = set_otable(a, &c, SVGA_OTABLE_MOB, sizeof(SVGAOTableMobEntry), SVK_MAX_MOBS);
@@ -270,8 +405,11 @@ void svk_gb_shutdown(SVK_ADAPTER *a)
     ULONG i;
     /* The device keeps pointers to the tables: only free once it is reset. */
     a->GbReady = FALSE;
-    svk_free_contig(a->CbVa);
-    a->CbVa = NULL;
+    for (i = 0; i < SVK_CB_SLOTS; i++) {
+        svk_free_contig(a->Cb[i].Va);
+        a->Cb[i].Va = NULL;
+    }
+    a->CbBusy = 0;
     for (i = 0; i < ARRAYSIZE(a->OTable); i++) {
         svk_free_contig(a->OTable[i]);
         a->OTable[i] = NULL;

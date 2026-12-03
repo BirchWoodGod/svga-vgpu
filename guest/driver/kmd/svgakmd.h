@@ -178,6 +178,13 @@ typedef struct _SVK_MODE {
 
 #define SVK_MAX_MODES 32
 
+#define SVK_CB_SLOTS 24          /* < SVGA_CB_MAX_QUEUED_PER_CONTEXT (32) */
+typedef struct _SVK_CBSLOT {
+    PVOID Va;                    /* SVGACBHeader + commands */
+    PHYSICAL_ADDRESS Pa;
+    UINT Fence;                  /* scheduler fence to report when this buffer is done (0: none) */
+} SVK_CBSLOT;
+
 typedef struct _SVK_ADAPTER {
     PDEVICE_OBJECT Pdo;
     DXGKRNL_INTERFACE Dxgk;
@@ -231,8 +238,15 @@ typedef struct _SVK_ADAPTER {
     /* 3D object model (gb.c) */
     BOOLEAN GbReady;
     KSPIN_LOCK CbLock;
-    PVOID CbVa;                  /* one command buffer (header + commands) */
-    PHYSICAL_ADDRESS CbPa;
+    SVK_CBSLOT Cb[SVK_CB_SLOTS]; /* command buffer ring (gb.c) */
+    ULONG CbHead, CbTail;        /* next to use, oldest in flight */
+    volatile ULONG CbBusy;       /* buffers in flight */
+    ULONG CbAsyncCount;
+    volatile LONG LiveSurfaces;  /* defined GB surfaces (leak check) */
+    BOOLEAN CbIrq;               /* async buffers raise SVGA_IRQFLAG_COMMAND_BUFFER */
+    BOOLEAN CbSync;              /* registry/debug: wait for every buffer (old behaviour) */
+    KTIMER CbTimer;              /* backup poll while buffers are in flight */
+    KDPC CbDpc;
     ULONGLONG CbSeq;
     PVOID OTable[8];             /* object tables by SVGAOTableType */
     /* object ids, recycled (Windows 11's DWM makes and frees thousands) */
@@ -304,6 +318,12 @@ void svk_vga_mode(SVK_ADAPTER *a);
 PVOID svk_alloc_contig(SIZE_T size, PHYSICAL_ADDRESS *pa);
 void svk_free_contig(PVOID va);
 NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset);
+NTSTATUS svk_cb_submit_ex(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset, BOOLEAN wait);
+void svk_cb_fence(SVK_ADAPTER *a, UINT fence);
+void svk_cb_poll(SVK_ADAPTER *a, BOOLEAN fromDpc);
+void svk_cb_drain(SVK_ADAPTER *a);
+void svk_cb_timer_start(SVK_ADAPTER *a);
+void svk_cb_timer_stop(SVK_ADAPTER *a);
 NTSTATUS svk_gb_init(SVK_ADAPTER *a);
 
 /* dx.c */
@@ -351,4 +371,5 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
 NTSTATUS APIENTRY SvkPreemptCommand(const HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *pArg);
 NTSTATUS APIENTRY SvkQueryCurrentFence(const HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *pArg);
 void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence);
+void svk_complete_fence_ex(SVK_ADAPTER *a, UINT fence, BOOLEAN queueDpc);
 void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes);
