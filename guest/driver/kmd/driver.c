@@ -53,7 +53,7 @@ static NTSTATUS APIENTRY SvkAddDevice(const PDEVICE_OBJECT Pdo, PVOID *MiniportD
         return STATUS_NO_MEMORY;
     RtlZeroMemory(a, sizeof(*a));
     a->Pdo = Pdo;
-    KeInitializeSpinLock(&a->PendingLock);
+    KeInitializeSpinLock(&a->DmaLock);
     *MiniportDeviceContext = a;
     SVK_LOG("AddDevice %p (PDO %p)\n", a, Pdo);
     svk_log_backtrace("AddDevice");
@@ -142,9 +142,9 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
     if (fbStart != 0 && fbStart != fb)
         SVK_LOG("warning: SVGA_REG_FB_START 0x%x != first memory BAR 0x%x\n", fbStart, fb);
 
-    a->Pending = ExAllocatePoolWithTag(NonPagedPool, sizeof(SVK_PENDING) * SVK_MAX_PENDING,
+    a->DmaBufs = ExAllocatePoolWithTag(NonPagedPool, sizeof(SVK_DMABUF) * SVK_MAX_DMABUFS,
                                        SVK_POOL_TAG);
-    if (a->Pending == NULL)
+    if (a->DmaBufs == NULL)
         return STATUS_NO_MEMORY;
 
     svk_build_mode_list(a);
@@ -161,10 +161,11 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
     SVK_ADAPTER *a = MiniportDeviceContext;
     SVK_LOG("StopDevice\n");
     svk_hw_shutdown(a);
-    if (a->Pending) {
-        ExFreePoolWithTag(a->Pending, SVK_POOL_TAG);
-        a->Pending = NULL;
+    if (a->DmaBufs) {
+        ExFreePoolWithTag(a->DmaBufs, SVK_POOL_TAG);
+        a->DmaBufs = NULL;
     }
+    a->NumDmaBufs = 0;
     a->Started = FALSE;
     return STATUS_SUCCESS;
 }
@@ -451,7 +452,6 @@ static NTSTATUS APIENTRY SvkQueryDeviceDescriptor(const PVOID MiniportDeviceCont
 /* Devices and contexts                                                */
 /* ------------------------------------------------------------------ */
 
-#define SVK_DMA_BUFFER_SIZE (64 * 1024)
 
 static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDEVICE *pArg)
 {
@@ -542,11 +542,8 @@ static NTSTATUS APIENTRY SvkSetPointerShape(const HANDLE hAdapter, const DXGKARG
 static NTSTATUS APIENTRY SvkResetFromTimeout(const HANDLE hAdapter)
 {
     SVK_ADAPTER *a = hAdapter;
-    KIRQL irql;
+    UNREFERENCED_PARAMETER(a);
     SVK_LOG("ResetFromTimeout\n");
-    irql = svk_lock(&a->PendingLock);
-    a->PendingCount = 0;
-    svk_unlock(&a->PendingLock, irql);
     return STATUS_SUCCESS;
 }
 

@@ -135,15 +135,20 @@ typedef struct _SVK_CMD_BLT {
     ULONG NumRects;       /* followed by NumRects RECTs (dst sub-rects) */
 } SVK_CMD_BLT;
 
-/* A resolved submission waiting for DxgkDdiSubmitCommand. */
-#define SVK_MAX_PENDING 64
-#define SVK_PENDING_BYTES 4096
+/*
+ * DMA buffers we have seen in DxgkDdiPatch: SubmitCommand only gets the
+ * physical address, and dxgkrnl skips Patch when it resubmits a buffer whose
+ * allocations did not move, so the mapping is remembered per buffer.
+ */
+#define SVK_MAX_DMABUFS 256
+#define SVK_DMA_BUFFER_SIZE (64 * 1024)
+#define SVK_MAX_CMD_BYTES 4096
 
-typedef struct _SVK_PENDING {
-    UINT FenceId;
-    ULONG Bytes;
-    UCHAR Data[SVK_PENDING_BYTES];
-} SVK_PENDING;
+typedef struct _SVK_DMABUF {
+    ULONGLONG Phys;
+    PUCHAR Va;
+    ULONG Size;
+} SVK_DMABUF;
 
 /* ------------------------------------------------------------------ */
 /* Adapter state                                                       */
@@ -200,10 +205,9 @@ typedef struct _SVK_ADAPTER {
     /* Scheduler state */
     volatile UINT LastSubmittedFence;
     volatile UINT LastCompletedFence;
-    KSPIN_LOCK PendingLock;
-    SVK_PENDING *Pending;        /* ring of SVK_MAX_PENDING */
-    ULONG PendingHead;
-    ULONG PendingCount;
+    KSPIN_LOCK DmaLock;
+    SVK_DMABUF *DmaBufs;         /* SVK_MAX_DMABUFS entries */
+    ULONG NumDmaBufs;
     ULONG VsyncCount;
 } SVK_ADAPTER;
 

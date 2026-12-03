@@ -107,16 +107,48 @@ void svk_fifo_write_cmd(SVK_ADAPTER *a, const ULONG *words, ULONG count)
 /* Screen                                                              */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Tell the host which part of the screen changed. With screen objects this
+ * is a blit from the "GMR framebuffer" (our primary, in VRAM) to screen 0,
+ * the screen-object present path; vmvga also needs a full-screen one after
+ * each DEFINE_SCREEN before it shows the new backing. Without screen
+ * objects: the legacy SVGA_CMD_UPDATE.
+ */
 void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h)
 {
-    ULONG cmd[5];
     if (w <= 0 || h <= 0)
         return;
-    cmd[0] = SVGA_CMD_UPDATE;
-    cmd[1] = (ULONG)x;
-    cmd[2] = (ULONG)y;
-    cmd[3] = (ULONG)w;
-    cmd[4] = (ULONG)h;
+    if (a->ScreenObjects && a->ScreenDefined) {
+        ULONG cmd[8];
+        cmd[0] = SVGA_CMD_BLIT_GMRFB_TO_SCREEN;
+        cmd[1] = (ULONG)x;          /* srcOrigin */
+        cmd[2] = (ULONG)y;
+        cmd[3] = (ULONG)x;          /* destRect left, top, right, bottom */
+        cmd[4] = (ULONG)y;
+        cmd[5] = (ULONG)(x + w);
+        cmd[6] = (ULONG)(y + h);
+        cmd[7] = 0;                 /* screen id */
+        svk_fifo_write_cmd(a, cmd, 8);
+    } else {
+        ULONG cmd[5];
+        cmd[0] = SVGA_CMD_UPDATE;
+        cmd[1] = (ULONG)x;
+        cmd[2] = (ULONG)y;
+        cmd[3] = (ULONG)w;
+        cmd[4] = (ULONG)h;
+        svk_fifo_write_cmd(a, cmd, 5);
+    }
+}
+
+/* The source of BLIT_GMRFB_TO_SCREEN: the primary in VRAM, 32 bpp. */
+static void define_gmrfb(SVK_ADAPTER *a, ULONGLONG vramOffset, ULONG pitch)
+{
+    ULONG cmd[5];
+    cmd[0] = SVGA_CMD_DEFINE_GMRFB;
+    cmd[1] = SVGA_GMR_FRAMEBUFFER;   /* ptr.gmrId */
+    cmd[2] = (ULONG)vramOffset;      /* ptr.offset */
+    cmd[3] = pitch;                  /* bytesPerLine */
+    cmd[4] = 32 | (24 << 8);         /* format: bitsPerPixel 32, colorDepth 24 */
     svk_fifo_write_cmd(a, cmd, 5);
 }
 
@@ -150,6 +182,7 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
         /* Legacy registers too, so the device leaves VGA mode. */
         svk_reg_write(a, SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);
         svk_fifo_write_cmd(a, (const ULONG *)&c, sizeof(c) / 4);
+        define_gmrfb(a, vramOffset, pitch);
         svk_fifo_sync(a);
         a->ScreenDefined = TRUE;
         SVK_LOG("scanout: screen object %ux%u pitch %u vram+0x%llx\n",

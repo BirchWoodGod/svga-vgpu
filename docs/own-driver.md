@@ -1,6 +1,10 @@
 # Our own Windows guest driver
 
-Status: **design + milestone 1 started** (2026-12-02). Code: [`guest/driver/`](../guest/driver/).
+Status (2026-12-02): **milestone 1 done**: Windows 7 SP1 x64 boots to its desktop on our own
+kernel-mode driver (1024×768, screen object, no VMware file in the guest). Next: the
+D3D11 path for Chupathingy (see "Plan for Chupathingy"). Code: [`guest/driver/`](../guest/driver/).
+
+![Windows 7 desktop and Start menu on our own driver](own-driver-win7-desktop.jpg)
 
 Until now the guest has used VMware's own SVGA driver (WDDM 1.1 on Windows 7, 9.17
 on Windows 11). Its current licence forbids using VMware Tools on any other
@@ -32,14 +36,14 @@ read for protocol facts only, as in the win7extended rules).
  Windows guest                                       Linux host
 ┌───────────────────────────────────────────┐      ┌────────────────────────────┐
 │ game / DWM                                │      │ QEMU vmvga (our patches)   │
-│   │ D3D9 (later D3D10/11 via DXGI)        │      │  FIFO / command buffers    │
-│ d3d9.dll runtime                          │      │  SVGA3D → D3D9/D3D11 calls │
-│   │ D3D9 UMD DDI                          │      │      │                     │
-│ svgaum.dll  (our UMD, milestone 2)        │      │  DXVK-native → Vulkan      │
+│   │ D3D11 / DXGI                          │      │  FIFO / command buffers    │
+│ d3d11.dll + dxgi.dll runtime              │      │  SVGA3D → D3D9/D3D11 calls │
+│   │ D3D10/11 UMD DDI                      │      │      │                     │
+│ svgaum.dll  (our UMD, milestone 3)        │      │  DXVK-native → Vulkan      │
 │   │ SVGA3D command streams in DMA buffers │      └──────▲─────────────────────┘
 │ dxgkrnl (WDDM scheduler + memory manager) │             │ SVGA II PCI device
 │   │ DxgkDdi* calls                         │             │ (15AD:0405)
-│ svgavgpu.sys (our KMD, milestone 1) ──────┼─────────────┘
+│ svgavgpu.sys (our KMD, milestone 1 done) ─┼─────────────┘
 └───────────────────────────────────────────┘ BAR0 ports, BAR1 VRAM, BAR2 FIFO
 ```
 
@@ -49,19 +53,18 @@ and video memory manager, not a display-only driver (KMDOD needs WDDM 1.2 = Wind
 It owns the SVGA device: ID negotiation, FIFO, VRAM segment, modes and scan-out,
 fences, and later GMRs/MOBs and SVGA3D context/surface ids.
 
-**User-mode driver (UMD), `svgaum.dll` / `svgaum32.dll`** (milestone 2+). Implements
-the D3D9 UMD DDI (`OpenAdapter`, `CreateDevice`, `CreateResource`, `DrawPrimitive`...),
-translates it into SVGA3D commands (the VGPU9 command set vmvga already turns into D3D9
-calls on DXVK), and hands them to the KMD as DMA buffers through the runtime's
-`pfnRenderCb`. The KMD patches surface/GMR ids and submits them to the device. Later a
-D3D10/11 UMD on the VGPU10 command set (vmvga already maps it to D3D11 on DXVK).
-Our existing `guest/umd-shim` knowledge of the D3D9 DDI carries over.
+**User-mode driver (UMD), `svgaum.dll`** (milestone 3). Implements the D3D10/11 UMD DDI
+and translates it into SVGA3D DX (VGPU10) commands, which vmvga already maps to D3D11 on
+DXVK; shader bytecode passes through. It hands command streams to the KMD as DMA buffers
+through the runtime's `pfnRenderCb`. The first workload is Chupathingy's Direct3D 11
+renderer (see "Plan for Chupathingy"). The D3D9 DDI work in `guest/umd-shim` remains a
+reference if a D3D9 UMD is ever wanted.
 
-**Why WDDM 1.1 first:** simplest model that still gives DWM/Aero and D3D9Ex on Windows 7,
+**Why WDDM 1.1 first:** simplest model that still gives D3D11 (and DWM) on Windows 7,
 and the same binary loads on Windows 10/11 (they still accept WDDM 1.x drivers: our
 tests with VMware's 9.17 driver ran on Windows 11 as WDDM 1.1). WDDM 1.3/2.0 (needed for
-D3D11 feature level 11 on Windows 10+, and for DX12 later) come after the D3D9 path
-works.
+D3D11 feature level 11 on Windows 10+, and for DX12 later) come after the D3D11 path
+works on Windows 7.
 
 ## SVGA features used
 
@@ -84,36 +87,99 @@ device. If that holds, the gaming-VM app loses its one root setup step.
 
 ## Milestones
 
-**M1 – KMD boots, sets modes, shows the desktop** (in progress)
-- DriverEntry → `DxgkInitialize` with every WDDM 1.1 DDI implemented or stubbed.
-- StartDevice: PCI resources from `DxgkCbGetDeviceInformation` (port BAR, VRAM BAR,
-  FIFO BAR, IRQ), `SVGA_ID_2`, caps, FIFO init, `CONFIG_DONE`.
-- One memory segment = VRAM (CPU visible, linear); the memory manager places the
-  primary, the GDI shadow surface and staging surfaces in it.
-- VidPN: one source, one always-connected monitor (no EDID yet), mode list filtered
-  by `SVGA_REG_MAX_WIDTH/HEIGHT` and VRAM size, 1024×768 preferred.
-- Scan-out: `SetVidPnSourceAddress` → `SVGA_CMD_DEFINE_SCREEN` at the primary's VRAM
-  offset; `Present` (GDI blt/colour fill) runs on the CPU and sends `SVGA_CMD_UPDATE`.
-- "GPU" = CPU: DMA buffers carry our own packets; `Patch` resolves allocation addresses
-  into a pending record keyed by fence; `SubmitCommand` executes it and reports the fence
-  with `DxgkCbNotifyInterrupt` (through `DxgkCbSynchronizeExecution`) + DPC. Paging
-  operations (transfer/fill) are done on the CPU in `BuildPagingBuffer`.
-- Resize: changing resolution from the Windows control panel works through the VidPN;
-  a host-driven resize (window size → guest mode) needs either an EDID with the
-  host's size or an escape from a small guest service. Planned after the first boot.
-- Exit: Windows 7 boots to the desktop on our driver in test-signing mode; resolution
-  changes work; no VMware file anywhere in the guest.
+The test workload is **Chupathingy** (the Halo CE port) running in the Windows VM
+(owner, 2026-12-02), so the user-mode side follows its renderers, not D3D9 games.
 
-**M2 – UMD D3D9, basic triangles.** `svgaum.dll` with the D3D9 DDI; SVGA3D contexts and
-surfaces, fences via `SVGA_CMD_FENCE` + IRQ, GMR2 for system-memory allocations; the
-`d3d9test` triangle draws and reads back correctly.
+**M1 – KMD boots, sets modes, shows the desktop: DONE (2026-12-02, Windows 7 SP1).**
+- DriverEntry → `DxgkInitialize` (interface `WIN7`); StartDevice reads the PCI resources
+  (port BAR, VRAM BAR 128 MB, FIFO BAR 2 MB, IRQ), negotiates `SVGA_ID_2`, sets up the FIFO
+  (vmvga: caps 0xcdf6ffff, FIFO caps 0x3d7, screen objects, max 2560×1600); 20 modes.
+- One VRAM memory segment (CPU visible); primary, GDI shadow and staging surfaces live there.
+- VidPN: one source, one always-connected monitor without EDID, 1024×768 preferred.
+- Scan-out: `SetVidPnSourceAddress` → `SVGA_CMD_DEFINE_SCREEN` (screen 0, backing in
+  `SVGA_GMR_FRAMEBUFFER` at the primary's VRAM offset) + `SVGA_CMD_DEFINE_GMRFB`; every
+  update is `SVGA_CMD_BLIT_GMRFB_TO_SCREEN`.
+- "GPU" = CPU: `Present` (GDI blt/colour fill from CDD's shadow surface) writes our packets
+  into the DMA buffer, pre-patched with the allocation list's current addresses;
+  `Patch` fixes them in place when allocations moved; `SubmitCommand` finds the buffer
+  (remembered from Patch, else `MmGetVirtualForPhysical`), runs it on the CPU, and reports
+  the fence (`DxgkCbNotifyInterrupt` via `DxgkCbSynchronizeExecution`, then the DPC).
+  Paging (transfer/fill) runs on the CPU in `BuildPagingBuffer`.
+- Not yet: resolution changes from the control panel and host-driven resize (needs testing /
+  an EDID), hardware cursor, interrupts (fences complete synchronously), Windows 10/11.
 
-**M3 – Aero/DWM.** D3D9Ex features DWM needs (shared surfaces, flip/present to the
-primary via `BLIT_SURFACE_TO_SCREEN`), hardware cursor, vsync interrupt; Halo Online and
-Heaven D3D9 as regression games (the old VMware-driver numbers are the baseline).
+**M2 – KMD 3D plumbing.** What the VGPU10 (DX) command set needs on vmvga: real fences
+(`SVGA_CMD_FENCE` + IRQ), command buffers (`SVGA_REG_COMMAND_LOW/HIGH`), guest-backed objects
+(MOBs, `SVGA_CAP_GBOBJECTS`), allocations backed by guest memory, DX context ids, an
+escape/UMD-private channel. Also: modes from the control panel, host-driven resize, cursor.
 
-**M4 – games, D3D10/11.** Command buffers, MOBs/guest-backed objects, a VGPU10 UMD for
-D3D10/11; then WDDM 1.3/2.0 for feature level 11 on Windows 10/11.
+**M3 – D3D11 UMD, first triangle.** `svgaum.dll` (x64; `svgaum32.dll` later) with the
+D3D10/11 user-mode DDI (`d3d10umddi.h`) on WDDM 1.1, emitting SVGA3D DX commands. Feature
+level 10_0 first, then 11_0 (the host path already runs FL 11_0 through DXVK D3D11 with
+VMware's UMD, see [windows11.md](windows11.md)). DXGI present to the primary. Exit:
+`guest/d3dtest/d3d11test` draws and reads back correctly.
+
+**M4 – Chupathingy on D3D11 in the VM.** Windows 7 x64 with KB2533623 (the later
+`04-net48` snapshot), Chupathingy from the project's CI artifacts, the owner's own Halo CE
+data, `display.renderer = "d3d11"`. Exit: a map loads and plays; picture compared with a
+host run.
+
+**M5 – speed, Windows 10/11, DWM.** Performance (no per-call FIFO syncs, IRQ-driven), the
+same driver on Windows 10/11, DWM/Aero if wanted (Windows 7's DWM uses D3D10.1, which the
+same UMD can offer).
+
+## Plan for Chupathingy (2026-12-02)
+
+What Chupathingy's Windows build can draw with (`github/chupathingyce`, `docs/builds.md`,
+`docs/settings.md`, `port/linux/src/sdl_platform.c`):
+
+| Renderer | Setting | State | Needs from the guest |
+|---|---|---|---|
+| OpenGL (own renderer, `d3d8_gl.c`) | `"gl"`, default | most mature: every platform, picture checks | OpenGL **4.5 core**, falls back to **3.3 core** (the "legacy" path) |
+| Direct3D 11 via bgfx | `"d3d11"` | "for testing", 64-bit only, falls back to GL | D3D11 (feature level 10/11) |
+| Vulkan via bgfx | `"bgfx"` | "for testing", 64-bit only | a Vulkan driver |
+
+No D3D9 renderer, so the D3D9 UMD plan is dropped.
+
+**(a) Our own D3D11 UMD on SVGA's VGPU10 path (recommended).**
+- Shaders need no compiler: the D3D runtime hands the driver SM4/SM5 bytecode, and the
+  VGPU10 command set takes the same token format (`VGPU10ShaderTokens.h`); the UMD wraps it
+  in `SVGA_3D_CMD_DX_DEFINE_SHADER` and binds it. vmvga already turns VGPU10 into D3D11 calls
+  on DXVK and has run FL 11_0 (Unigine Heaven) with VMware's UMD, so the host side is proven.
+- The work is DDI plumbing: ~150 entry points (resources, views, state objects, input
+  layouts, draws, queries, map/unmap, DXGI present) mapping to DX commands one-to-one.
+- Size, our code: KMD M2 additions ~4–6k lines; UMD ~15–25k lines. Rough effort: a few
+  weeks of agent work to a first triangle, a few months to "Chupathingy plays well".
+- Risk: Chupathingy's D3D11 path is the less tested one (bgfx, "testing"); its bugs would be
+  ours to find too. Fixing them upstream is Chupathingy work, separate from the driver.
+
+**(b) Our own OpenGL ICD.** Chupathingy's best path, but a from-scratch OpenGL 3.3/4.5 core
+driver means the whole GL state machine **plus a GLSL compiler** to VGPU10 tokens, plus the
+WGL ICD interface. Size: easily 60–100k+ lines; many months to years. Not realistic as the
+first target.
+
+**(c) Other routes.**
+- *GL on top of our D3D11 driver inside the guest*: ANGLE (Google, BSD) implements OpenGL ES
+  on D3D11. Chupathingy already has a GLES 3 renderer (Android), so a Windows build using
+  GLES-on-ANGLE would run on (a) unchanged. Needs a Chupathingy build option, no driver work;
+  worth trying once (a) draws.
+- *Vulkan in the guest*: SVGA has no Vulkan; a guest Vulkan ICD would need a new host protocol
+  (a different device). Out of scope.
+- *Option for the owner, not started: reuse Mesa.* Mesa's `svga` gallium driver (MIT,
+  VMware-authored) plus Mesa's WGL frontend gives a complete OpenGL 4.x driver with a GLSL
+  compiler for this exact device; Mesa also has a D3D10 UMD frontend (`d3d10umd`, VMware-
+  authored, MIT). We would write a Windows WDDM winsys (~3–5k lines) and the build glue. That
+  would save many months for OpenGL (path b) and would make the default, most mature
+  Chupathingy renderer usable. It conflicts with the current "from scratch, no Mesa/VMware
+  code" rule, so it's the owner's call.
+
+**Recommendation:** (a) now; try ANGLE (c) on top of it when D3D11 draws; ask the owner about
+Mesa if OpenGL (Chupathingy's default) turns out to be what matters.
+
+**Running Chupathingy in the VM:** the project's own CI build (`gh run download` from
+`ChupathingyCE/chupathingyce`) and the owner's Halo CE installer `DUMP/halocesetup_en_1.00.exe`
+for the game data, copied only into the VM overlay. Never committed or uploaded. Windows 7
+needs KB2533623 (in the convenience rollup → the `04-net48` snapshot).
 
 ## Target OS
 
@@ -173,13 +239,35 @@ D3D10/11; then WDDM 1.3/2.0 for feature level 11 on Windows 10/11.
    inbox VGA driver; or boot the overlay with `-vga std` (the driver doesn't load on a
    different PCI ID) and run `uninstall.cmd`.
 
+## Bring-up findings (Windows 7 SP1, 2026-12-02)
+
+What it took to get from "compiles" to the desktop. Useful for anyone writing a WDDM driver.
+1. **Catalog:** Windows 7's PnP looks catalog members up by tag with a binary search, so the
+   members must be sorted by tag (the hash as upper-case hex). The PE member needs the usual
+   `SpcPeImageData` (flags `includeResources`, link `<<<Obsolete>>>`). Without these, pnputil
+   says "The hash for the file is not present in the specified catalog file" for the `.sys`
+   even though the hash is right (`guest/driver/sign/mkcat.py` does both).
+2. **INF:** display settings belong in `[DDInstall.SoftwareSettings]` (HKR = the adapter's
+   video key), with `UserModeDriverName`.
+3. **`DxgkDdiLinkDevice` must not fail:** Windows 7 calls it right after AddDevice when the
+   pointer is set; an error makes dxgkrnl remove the adapter (AddDevice → RemoveDevice, no
+   StartDevice, desktop stays on VGA with the device reported "OK"). It's optional, so we leave
+   it NULL. Found by logging the caller chain as module+offset (`kmd/trace.c`) and looking those
+   up in dxgkrnl's public symbols (Microsoft symbol server; symbols not kept in git).
+4. **Patch is skipped for most DMA buffers:** dxgkrnl calls `DxgkDdiPatch` only when an
+   allocation moved since the driver last saw it. Present must write the current addresses
+   from the allocation list itself, and SubmitCommand must work from the DMA buffer's
+   physical address.
+5. **vmvga screen handoff:** after `DEFINE_SCREEN`, vmvga keeps showing the old VGA picture
+   until a full-screen `BLIT_GMRFB_TO_SCREEN` arrives; `SVGA_CMD_UPDATE` doesn't end it.
+6. `DxgkDdiSubmitCommand` runs at DISPATCH_LEVEL on Windows 7 (logged), and
+   `DxgkCbSynchronizeExecution` works from there.
+
 ## Open questions
 
-- Does Windows 7 accept a WDDM 1.1 driver without a user-mode driver for the desktop
-  (GDI through CDD only)? M1 assumes yes (no `UserModeDriverName` in the INF); if not,
-  a stub UMD that fails `OpenAdapter` cleanly comes forward from M2.
-- Is `DxgkDdiSubmitCommand` called at DIRQL on Windows 7? The driver handles both
-  (logs the IRQL of the first fence).
+- Windows 7 runs the desktop without a user-mode driver (GDI through CDD only), with
+  `UserModeDriverName` naming a DLL that doesn't exist yet. D3D and DWM fail to open the adapter
+  until M3.
 - vmvga ignores `SVGA_SCREEN_BLANKING` (keeps the last picture); fine for M1.
 - Release signing (attestation/EV certificate) is out of scope while this is a pet
   project; test-signing mode is the plan.

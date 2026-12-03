@@ -1,8 +1,8 @@
 /*
  * Present, patching and the milestone-1 "GPU": DMA buffers hold SVK_CMD_*
- * packets; DxgkDdiPatch resolves allocation addresses into a pending record
- * keyed by the submission fence; DxgkDdiSubmitCommand runs it on the CPU and
- * reports the fence done.
+ * packets; DxgkDdiPatch resolves allocation addresses in place and remembers
+ * the buffer's virtual address; DxgkDdiSubmitCommand runs the submitted range
+ * on the CPU and reports the fence done.
  *
  * Written from Microsoft's public WDDM scheduling documentation.
  * SPDX-License-Identifier: MIT
@@ -18,6 +18,12 @@ static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG inde
     const SVK_ALLOCATION *alloc = al->hDeviceSpecificAllocation;
     RtlZeroMemory(s, sizeof(*s));
     s->AllocIndex = index;
+    /*
+     * Pre-patch with the allocation's current address: when it doesn't move
+     * before submission, dxgkrnl skips DxgkDdiPatch for this buffer.
+     */
+    if (al->SegmentId != 0)
+        s->Address = (ULONGLONG)al->PhysicalAddress.QuadPart;
     if (alloc) {
         s->Pitch = alloc->Info.Pitch;
         s->Bpp = alloc->Info.Bpp;
@@ -38,12 +44,16 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
                   pArg->SrcRect.left, pArg->SrcRect.top, pArg->SrcRect.right, pArg->SrcRect.bottom,
                   pArg->DstRect.left, pArg->DstRect.top, pArg->DstRect.right, pArg->DstRect.bottom,
                   pArg->SubRectCnt);
+    SVK_LOG_FIRST(20, "  present dma va %p phys 0x%llx seg %u src seg %u 0x%llx dst seg %u 0x%llx\n",
+                  pArg->pDmaBuffer, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, pArg->DmaBufferSegmentId,
+                  pArg->pAllocationList[0].SegmentId, (ULONGLONG)pArg->pAllocationList[0].PhysicalAddress.QuadPart,
+                  pArg->pAllocationList[1].SegmentId, (ULONGLONG)pArg->pAllocationList[1].PhysicalAddress.QuadPart);
     if (!pArg->Flags.Blt && !pArg->Flags.ColorFill) {
         SVK_LOG("Present: flags 0x%x not supported\n", pArg->Flags.Value);
         return STATUS_NOT_SUPPORTED;
     }
     size = sizeof(SVK_CMD_BLT) + nrects * sizeof(RECT);
-    if (size > SVK_PENDING_BYTES - 64)
+    if (size > SVK_MAX_CMD_BYTES)
         return STATUS_INVALID_PARAMETER;
     if (pArg->DmaSize < size || pArg->PatchLocationListOutSize < 2)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
@@ -122,43 +132,78 @@ static void resolve(UCHAR *data, ULONG bytes, const DXGK_ALLOCATIONLIST *list, U
     }
 }
 
+static void remember_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, PUCHAR va, ULONG size)
+{
+    KIRQL irql;
+    ULONG i;
+    irql = svk_lock(&a->DmaLock);
+    for (i = 0; i < a->NumDmaBufs; i++) {
+        if (a->DmaBufs[i].Phys == phys) {
+            a->DmaBufs[i].Va = va;
+            a->DmaBufs[i].Size = size;
+            break;
+        }
+    }
+    if (i == a->NumDmaBufs) {
+        if (a->NumDmaBufs < SVK_MAX_DMABUFS) {
+            a->DmaBufs[a->NumDmaBufs].Phys = phys;
+            a->DmaBufs[a->NumDmaBufs].Va = va;
+            a->DmaBufs[a->NumDmaBufs].Size = size;
+            a->NumDmaBufs++;
+        } else {
+            i = (ULONG)-1;
+        }
+    }
+    svk_unlock(&a->DmaLock, irql);
+    if (i == (ULONG)-1)
+        SVK_LOG_FIRST(5, "Patch: DMA buffer table full\n");
+}
+
+static PUCHAR find_dmabuf(SVK_ADAPTER *a, ULONGLONG phys, ULONG *size)
+{
+    KIRQL irql;
+    ULONG i;
+    PUCHAR va = NULL;
+    irql = svk_lock(&a->DmaLock);
+    for (i = 0; i < a->NumDmaBufs; i++) {
+        if (a->DmaBufs[i].Phys == phys) {
+            va = a->DmaBufs[i].Va;
+            *size = a->DmaBufs[i].Size;
+            break;
+        }
+    }
+    svk_unlock(&a->DmaLock, irql);
+    if (va == NULL) {
+        /*
+         * A buffer Patch never saw. DMA buffers live in nonpaged system
+         * memory (DmaBufferSegmentSet = 0), so the kernel can translate.
+         */
+        PHYSICAL_ADDRESS pa;
+        pa.QuadPart = (LONGLONG)phys;
+        va = MmGetVirtualForPhysical(pa);
+        if (va) {
+            *size = SVK_DMA_BUFFER_SIZE;
+            remember_dmabuf(a, phys, va, SVK_DMA_BUFFER_SIZE);
+        }
+    }
+    return va;
+}
+
 NTSTATUS APIENTRY SvkPatch(const HANDLE hAdapter, const DXGKARG_PATCH *pArg)
 {
     SVK_ADAPTER *a = hAdapter;
     PUCHAR buf = pArg->pDmaBuffer;
     UINT start = pArg->DmaBufferSubmissionStartOffset, end = pArg->DmaBufferSubmissionEndOffset;
-    SVK_PENDING *p;
-    KIRQL irql;
-    ULONG bytes = end - start;
 
-    SVK_LOG_FIRST(20, "Patch fence %u bytes %u allocs %u\n", pArg->SubmissionFenceId, bytes, pArg->AllocationListSize);
-    if (bytes > SVK_PENDING_BYTES) {
-        SVK_LOG("Patch: submission of %u bytes too large\n", bytes);
-        bytes = 0;
-    }
-    irql = svk_lock(&a->PendingLock);
-    if (a->PendingCount >= SVK_MAX_PENDING) {
-        svk_unlock(&a->PendingLock, irql);
-        SVK_LOG("Patch: pending ring full (fence %u)\n", pArg->SubmissionFenceId);
-        return STATUS_SUCCESS;
-    }
-    p = &a->Pending[(a->PendingHead + a->PendingCount) % SVK_MAX_PENDING];
-    svk_unlock(&a->PendingLock, irql);
-
-    /*
-     * Fill the slot outside the lock (the scheduler calls Patch and
-     * SubmitCommand for our one node from one thread, so nobody else
-     * produces records), then publish it.
-     */
-    p->FenceId = pArg->SubmissionFenceId;
-    p->Bytes = bytes;
-    if (bytes) {
-        RtlCopyMemory(p->Data, buf + start, bytes);
-        resolve(p->Data, bytes, pArg->pAllocationList, pArg->AllocationListSize);
-    }
-    irql = svk_lock(&a->PendingLock);
-    a->PendingCount++;
-    svk_unlock(&a->PendingLock, irql);
+    SVK_LOG_FIRST(40, "Patch fence %u phys 0x%llx va %p range %u-%u allocs %u seg0 %u addr0 0x%llx\n",
+                  pArg->SubmissionFenceId, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, buf,
+                  start, end, pArg->AllocationListSize,
+                  pArg->AllocationListSize ? pArg->pAllocationList[0].SegmentId : 99,
+                  pArg->AllocationListSize ? (ULONGLONG)pArg->pAllocationList[0].PhysicalAddress.QuadPart : 0);
+    remember_dmabuf(a, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, buf, pArg->DmaBufferSize);
+    /* Resolve addresses in place: the buffer may be resubmitted unpatched. */
+    if (end > start && end <= pArg->DmaBufferSize)
+        resolve(buf + start, end - start, pArg->pAllocationList, pArg->AllocationListSize);
     return STATUS_SUCCESS;
 }
 
@@ -254,30 +299,21 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
 NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *pArg)
 {
     SVK_ADAPTER *a = hAdapter;
-    KIRQL irql;
-
+    
     a->LastSubmittedFence = pArg->SubmissionFenceId;
-    SVK_LOG_FIRST(30, "Submit fence %u paging %u range %u-%u\n", pArg->SubmissionFenceId, pArg->Flags.Paging,
+    SVK_LOG_FIRST(40, "Submit fence %u paging %u phys 0x%llx range %u-%u\n", pArg->SubmissionFenceId,
+                  pArg->Flags.Paging, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart,
                   pArg->DmaBufferSubmissionStartOffset, pArg->DmaBufferSubmissionEndOffset);
     if (!pArg->Flags.Paging) {
-        /* Run every pending record up to and including this fence. */
-        for (;;) {
-            SVK_PENDING *p = NULL;
-            irql = svk_lock(&a->PendingLock);
-            if (a->PendingCount) {
-                p = &a->Pending[a->PendingHead];
-                if ((INT)(p->FenceId - pArg->SubmissionFenceId) > 0)
-                    p = NULL;
-            }
-            svk_unlock(&a->PendingLock, irql);
-            if (p == NULL)
-                break;
-            svk_execute(a, p->Data, p->Bytes);
-            irql = svk_lock(&a->PendingLock);
-            a->PendingHead = (a->PendingHead + 1) % SVK_MAX_PENDING;
-            a->PendingCount--;
-            svk_unlock(&a->PendingLock, irql);
-        }
+        ULONG size = 0;
+        PUCHAR va = find_dmabuf(a, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, &size);
+        if (va == NULL)
+            SVK_LOG_FIRST(10, "Submit: unknown DMA buffer 0x%llx (fence %u)\n",
+                          (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, pArg->SubmissionFenceId);
+        else if (pArg->DmaBufferSubmissionEndOffset <= size &&
+                 pArg->DmaBufferSubmissionEndOffset > pArg->DmaBufferSubmissionStartOffset)
+            svk_execute(a, va + pArg->DmaBufferSubmissionStartOffset,
+                        pArg->DmaBufferSubmissionEndOffset - pArg->DmaBufferSubmissionStartOffset);
     }
     /* Paging buffers already ran in BuildPagingBuffer. */
     svk_complete_fence(a, pArg->SubmissionFenceId, FALSE, 0);
