@@ -32,6 +32,9 @@ void svk_log(const char *fmt, ...);
 extern BOOLEAN g_svk_debugcon;
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
+void svk_log_backtrace(const char *what);
+/* Log only the first n times a site is reached (bring-up tracing). */
+#define SVK_LOG_FIRST(n, ...) do { static LONG c_; if (InterlockedIncrement(&c_) <= (n)) svk_log(__VA_ARGS__); } while (0)
 
 /*
  * Locks usable from any IRQL: some DDIs (SetVidPnSourceAddress, the

@@ -34,6 +34,10 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
     D3DDDI_PATCHLOCATIONLIST *pl = pArg->pPatchLocationListOut;
     UNREFERENCED_PARAMETER(hContext);
 
+    SVK_LOG_FIRST(20, "Present flags 0x%x src %d,%d-%d,%d dst %d,%d-%d,%d rects %u\n", pArg->Flags.Value,
+                  pArg->SrcRect.left, pArg->SrcRect.top, pArg->SrcRect.right, pArg->SrcRect.bottom,
+                  pArg->DstRect.left, pArg->DstRect.top, pArg->DstRect.right, pArg->DstRect.bottom,
+                  pArg->SubRectCnt);
     if (!pArg->Flags.Blt && !pArg->Flags.ColorFill) {
         SVK_LOG("Present: flags 0x%x not supported\n", pArg->Flags.Value);
         return STATUS_NOT_SUPPORTED;
@@ -127,6 +131,7 @@ NTSTATUS APIENTRY SvkPatch(const HANDLE hAdapter, const DXGKARG_PATCH *pArg)
     KIRQL irql;
     ULONG bytes = end - start;
 
+    SVK_LOG_FIRST(20, "Patch fence %u bytes %u allocs %u\n", pArg->SubmissionFenceId, bytes, pArg->AllocationListSize);
     if (bytes > SVK_PENDING_BYTES) {
         SVK_LOG("Patch: submission of %u bytes too large\n", bytes);
         bytes = 0;
@@ -193,6 +198,8 @@ static void exec_rect(SVK_ADAPTER *a, const SVK_CMD_BLT *c, RECT d)
         return;
     w = d.right - d.left;
     h = d.bottom - d.top;
+    SVK_LOG_FIRST(20, "exec op 0x%x src 0x%llx dst 0x%llx rect %d,%d %dx%d\n", c->Hdr.Op, c->Src.Address,
+                  c->Dst.Address, d.left, d.top, w, h);
     for (y = 0; y < h; y++) {
         PUCHAR dst = surf_ptr(a, &c->Dst, d.left, d.top + y);
         if (dst == NULL || dst + (SIZE_T)w * 4 > a->Vram + a->VramSize)
@@ -250,6 +257,8 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
     KIRQL irql;
 
     a->LastSubmittedFence = pArg->SubmissionFenceId;
+    SVK_LOG_FIRST(30, "Submit fence %u paging %u range %u-%u\n", pArg->SubmissionFenceId, pArg->Flags.Paging,
+                  pArg->DmaBufferSubmissionStartOffset, pArg->DmaBufferSubmissionEndOffset);
     if (!pArg->Flags.Paging) {
         /* Run every pending record up to and including this fence. */
         for (;;) {

@@ -55,7 +55,7 @@ lld-link /nologo /driver /subsystem:native,6.01 /entry:GsDriverEntry /nodefaultl
     /machine:x64 /release /opt:ref /opt:icf /debug /pdb:"$OUT/svgavgpu.pdb" \
     /out:"$OUT/svgavgpu.sys" "${objs[@]}" \
     "$lib/BufferOverflowK.lib" "$lib/ntoskrnl.lib" "$lib/hal.lib" "$lib/displib.lib" \
-    "$lib/ntstrsafe.lib"
+    "$lib/ntstrsafe.lib" "$lib/aux_klib.lib"
 
 cp "$here/inf/svgavgpu.inf" "$OUT/"
 echo "built $OUT/svgavgpu.sys"

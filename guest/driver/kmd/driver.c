@@ -55,7 +55,8 @@ static NTSTATUS APIENTRY SvkAddDevice(const PDEVICE_OBJECT Pdo, PVOID *MiniportD
     a->Pdo = Pdo;
     KeInitializeSpinLock(&a->PendingLock);
     *MiniportDeviceContext = a;
-    SVK_LOG("AddDevice %p\n", a);
+    SVK_LOG("AddDevice %p (PDO %p)\n", a, Pdo);
+    svk_log_backtrace("AddDevice");
     return STATUS_SUCCESS;
 }
 
@@ -119,18 +120,23 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
     ULONG fb, fbStart;
 
     UNREFERENCED_PARAMETER(DxgkStartInfo);
+    SVK_LOG("StartDevice (interface size %u version %u)\n", DxgkInterface->Size, DxgkInterface->Version);
     a->Dxgk = *DxgkInterface;
     st = a->Dxgk.DxgkCbGetDeviceInformation(a->Dxgk.DeviceHandle, &a->DeviceInfo);
-    if (!NT_SUCCESS(st))
+    if (!NT_SUCCESS(st)) {
+        SVK_LOG("StartDevice: GetDeviceInformation 0x%x\n", st);
         return st;
+    }
     st = find_resources(a);
     if (!NT_SUCCESS(st))
         return st;
 
     /* If the two memory BARs came in the other order, the device knows. */
     st = svk_hw_init(a);
-    if (!NT_SUCCESS(st))
+    if (!NT_SUCCESS(st)) {
+        SVK_LOG("StartDevice: hw init 0x%x\n", st);
         return st;
+    }
     fbStart = svk_reg_read(a, SVGA_REG_FB_START);
     fb = (ULONG)a->VramPhys.QuadPart;
     if (fbStart != 0 && fbStart != fb)
@@ -166,6 +172,7 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
 static NTSTATUS APIENTRY SvkRemoveDevice(const PVOID MiniportDeviceContext)
 {
     SVK_LOG("RemoveDevice\n");
+    svk_log_backtrace("RemoveDevice");
     ExFreePoolWithTag(MiniportDeviceContext, SVK_POOL_TAG);
     return STATUS_SUCCESS;
 }
@@ -202,8 +209,8 @@ static NTSTATUS APIENTRY SvkNotifyAcpiEvent(const PVOID MiniportDeviceContext,
 {
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
     UNREFERENCED_PARAMETER(EventType);
-    UNREFERENCED_PARAMETER(Event);
     UNREFERENCED_PARAMETER(Argument);
+    SVK_LOG("NotifyAcpiEvent type %d event 0x%x\n", (int)EventType, Event);
     UNREFERENCED_PARAMETER(AcpiFlags);
     return STATUS_SUCCESS;
 }
@@ -227,7 +234,7 @@ static NTSTATUS APIENTRY SvkQueryInterface(const PVOID MiniportDeviceContext,
                                            PQUERY_INTERFACE QueryInterface)
 {
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
-    UNREFERENCED_PARAMETER(QueryInterface);
+    SVK_LOG("QueryInterface v%u size %u\n", QueryInterface->Version, QueryInterface->Size);
     return STATUS_NOT_SUPPORTED;
 }
 
@@ -598,16 +605,6 @@ static NTSTATUS APIENTRY SvkDestroyOverlay(const HANDLE hOverlay)
     return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS APIENTRY SvkLinkDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
-                                       const PVOID MiniportDeviceContext,
-                                       PLINKED_DEVICE LinkedDevice)
-{
-    UNREFERENCED_PARAMETER(PhysicalDeviceObject);
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
-    UNREFERENCED_PARAMETER(LinkedDevice);
-    return STATUS_NOT_SUPPORTED;
-}
-
 static NTSTATUS APIENTRY SvkSetDisplayPrivateDriverFormat(const HANDLE hDevice,
                                                           DXGKARG_SETDISPLAYPRIVATEDRIVERFORMAT *pArg)
 {
@@ -641,6 +638,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS st;
 
     SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
+    svk_log_backtrace("DriverEntry");
 
     RtlZeroMemory(&d, sizeof(d));
     d.Version = DXGKDDI_INTERFACE_VERSION_WIN7;
@@ -709,9 +707,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     d.DxgkDdiCreateContext = SvkCreateContext;
     d.DxgkDdiDestroyContext = SvkDestroyContext;
 
-    d.DxgkDdiLinkDevice = SvkLinkDevice;
+    /*
+     * No DxgkDdiLinkDevice: it is optional (linked multi-GPU adapters), and
+     * when present Windows 7 calls it right after AddDevice and treats any
+     * failure as fatal (AddDevice -> RemoveDevice, adapter left on VGA).
+     */
     d.DxgkDdiSetDisplayPrivateDriverFormat = SvkSetDisplayPrivateDriverFormat;
 
+    /* Win7 entries: kernel-mode GDI render (unused: no
+       SupportKernelModeCommandBuffer cap) and the CCD capability query. */
+    d.DxgkDdiRenderKm = SvkRender;
     d.DxgkDdiQueryVidPnHWCapability = SvkQueryVidPnHWCapability;
 
     st = DxgkInitialize(DriverObject, RegistryPath, &d);

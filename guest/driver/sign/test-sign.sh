@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test-sign the driver package in DIR (svgavgpu.sys + svgavgpu.inf):
-#  - make a self-signed code-signing certificate once (SVGA_TESTSIGN_DIR,
+#  - make a self-signed code-signing certificate once, SHA-1 for Windows 7
+#    without KB4474419 (SVGA_TESTSIGN_DIR,
 #    default <repo>/cache/testsign, git-ignored; never commit the key),
 #  - embed an Authenticode signature in the .sys (osslsigncode, SHA-1 so
 #    Windows 7 without SHA-2 updates accepts it),
@@ -18,7 +19,7 @@ osc=${OSSLSIGNCODE:-osslsigncode}
 mkdir -p "$keys"
 if [ ! -f "$keys/cert.pem" ]; then
     echo "creating test certificate in $keys"
-    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+    openssl req -x509 -newkey rsa:2048 -nodes -sha1 -days 3650 \
         -subj "/CN=svga-vgpu test signing (NOT TRUSTED)" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=codeSigning" \

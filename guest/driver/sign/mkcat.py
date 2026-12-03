@@ -109,19 +109,23 @@ def is_pe(data):
     return data[:2] == b"MZ" and len(data) > 0x40
 
 # ---------------------------------------------------------------- CTL
+# SpcLink file [2] -> SpcString unicode [0] "<<<Obsolete>>>": the conventional
+# placeholder, as in Windows' own catalogs.
+OBSOLETE_LINK = ctx(2, ctx(0, "<<<Obsolete>>>".encode("utf-16-be"), constructed=False))
+
 def member(path):
     data = open(path, "rb").read()
     name = os.path.basename(path)
     if is_pe(data):
         digest = pe_authenticode_sha1(data)
-        # SpcPeImageData { flags BIT STRING, file [0] SpcLink { file [2] SpcString { unicode [0] "" } } }
-        spc_value = seq(bitstring(), ctx(0, ctx(2, ctx(0, b"", constructed=False))))
+        # SpcPeImageData { flags BIT STRING (includeResources), file [0] SpcLink }
+        spc_value = seq(bitstring(b"\x80", unused=7), ctx(0, OBSOLETE_LINK))
         spc_type = OID_SPC_PE_IMAGE_DATA
         sip = "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}"   # PE image subject (mssip.h)
     else:
         digest = hashlib.sha1(data).digest()
-        # flat file: SpcLink file [2] SpcString unicode [0] ""
-        spc_value = ctx(2, ctx(0, b"", constructed=False))
+        # flat file: the value is just the SpcLink
+        spc_value = OBSOLETE_LINK
         spc_type = OID_SPC_CAB_DATA
         sip = "{DE351A42-8E59-11D0-8C47-00C04FC295EE}"   # flat file subject (mssip.h)
     tag = (digest.hex().upper() + "\0").encode("utf-16-le")
@@ -140,7 +144,10 @@ def build_ctl(files, now):
     members = [member(f) for f in files]
     for _, name, digest in members:
         print(f"  {name}: sha1 {digest.hex()}")
-    subjects = seq(*sorted(m[0] for m in members))
+    # Members sorted by their tag (the hash as hex): Windows looks them up by
+    # binary search, so a member out of tag order is "not in the catalog".
+    members.sort(key=lambda m: m[2].hex().upper())
+    subjects = seq(*(m[0] for m in members))
     # catalog-wide attribute: OSAttr (Windows 7 x64 = 2:6.1)
     osattr = seq(bmp("OSAttr"), integer(0x10010001), octets("2:6.1,2:6.2,2:6.3,2:10.0\0".encode("utf-16-le")))
     ext = seq(oid(OID_CAT_NAMEVALUE), octets(osattr))

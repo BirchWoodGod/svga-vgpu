@@ -225,6 +225,7 @@ NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGIN
     if (pArg->DmaSize < sizeof(nop))
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
+    SVK_LOG_FIRST(40, "Paging op %d\n", (int)pArg->Operation);
     switch (pArg->Operation) {
     case DXGK_OPERATION_TRANSFER: {
         SIZE_T size = pArg->Transfer.TransferSize;
@@ -250,6 +251,9 @@ NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGIN
                     (ULONGLONG)size);
             return STATUS_INVALID_PARAMETER;
         }
+        SVK_LOG_FIRST(20, "  transfer %u->%u size 0x%llx off 0x%x mdloff %u\n",
+                      pArg->Transfer.Source.SegmentId, pArg->Transfer.Destination.SegmentId,
+                      (ULONGLONG)size, off, pArg->Transfer.MdlOffset);
         RtlCopyMemory(dst, src, size);
         break;
     }

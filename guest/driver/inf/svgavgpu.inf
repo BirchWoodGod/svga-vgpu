@@ -10,7 +10,7 @@ Signature   = "$Windows NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Provider%
-DriverVer   = 12/02/2026,0.1.0.1
+DriverVer   = 12/02/2026,0.1.0.7
 CatalogFile = svgavgpu.cat
 
 [DestinationDirs]
@@ -32,6 +32,12 @@ svgavgpu.sys = 1
 [SvgaVgpu_Inst]
 FeatureScore = F8
 CopyFiles    = SvgaVgpu.Miniport
+
+; Display class: HKR in .SoftwareSettings is the adapter's video key
+; (Control\Video\{VideoID}\0000), which dxgkrnl reads. An AddReg in the
+; plain install section lands in the driver key instead, and Windows 7 then
+; keeps the old VGA settings: AddDevice, RemoveDevice, no StartDevice.
+[SvgaVgpu_Inst.SoftwareSettings]
 AddReg       = SvgaVgpu_SoftwareDeviceSettings
 
 [SvgaVgpu.Miniport]
@@ -40,6 +46,10 @@ svgavgpu.sys
 [SvgaVgpu_SoftwareDeviceSettings]
 HKR,, VideoDebugLevel,         %REG_DWORD%, 0
 HKR,, MinimumBitsPerPixel,     %REG_DWORD%, 32
+; Windows 7's dxgkrnl wants a user-mode driver name for a WDDM adapter. Ours
+; (milestone 2) doesn't exist yet: D3D fails to open the adapter, GDI works.
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, svgaum.dll
+HKR,, UserModeDriverNameWow,   %REG_MULTI_SZ%, svgaum32.dll
 
 [SvgaVgpu_Inst.Services]
 AddService = svgavgpu, 0x00000002, SvgaVgpu_Service
@@ -58,3 +68,4 @@ DiskName    = "svga-vgpu driver disk"
 DeviceName  = "svga-vgpu Display Adapter (SVGA II)"
 ServiceName = "svga-vgpu display miniport"
 REG_DWORD   = 0x00010001
+REG_MULTI_SZ = 0x00010000
