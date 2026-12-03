@@ -6,6 +6,8 @@
  * dispmprt.h DDIs). SPDX-License-Identifier: MIT
  */
 #include "svgakmd.h"
+
+BOOLEAN g_svk_win8_or_later;   /* set in DriverEntry (RtlGetVersion) */
 #include "svga3d_reg.h"
 #include <acpiioct.h>
 #include <stdarg.h>
@@ -451,9 +453,11 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
         caps->PresentationCaps.Value = 0;
         caps->PresentationCaps.NoScreenToScreenBlt = 1;
         caps->PresentationCaps.NoOverlapScreenBlt = 1;
-        /* Without this bit dxgkrnl reports a WDDM 1.1 driver as WDDM 1.0 (KMT
-           driver version 1000) and Windows 11's DWM limits it to FL 9_3. */
-        caps->PresentationCaps.SupportKernelModeCommandBuffer = 1;
+        /* Without this bit Windows 8+'s dxgkrnl reports a WDDM 1.1 driver as
+           WDDM 1.0 (KMT driver version 1000) and Windows 11's DWM limits it to
+           FL 9_3. Windows 7's CDD would send its GDI drawing to RenderKm, which
+           doesn't draw yet, so only from Windows 8 on (its CDD sent nothing). */
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = g_svk_win8_or_later;
         caps->MaxQueuedFlipOnVSync = 0;
         caps->FlipCaps.Value = 0;
         caps->SchedulingCaps.Value = 0;
@@ -764,6 +768,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                               REG_DWORD, &mark, sizeof(mark));
     }
     SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
+    {
+        RTL_OSVERSIONINFOW v;
+        RtlZeroMemory(&v, sizeof(v));
+        v.dwOSVersionInfoSize = sizeof(v);
+        if (NT_SUCCESS(RtlGetVersion(&v)))
+            g_svk_win8_or_later = v.dwMajorVersion > 6 || (v.dwMajorVersion == 6 && v.dwMinorVersion >= 2);
+        SVK_LOG("Windows %u.%u build %u\n", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
+    }
     svk_log_backtrace("DriverEntry");
 
     RtlZeroMemory(&d, sizeof(d));

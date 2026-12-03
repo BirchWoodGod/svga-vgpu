@@ -387,8 +387,9 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     `DXGADAPTER::Initialize` reports 1105 for a pre-WDDM-1.2 driver only if it has
     `DxgkDdiRenderKm` **and** `DXGK_DRIVERCAPS.PresentationCaps.SupportKernelModeCommandBuffer`
     (adapter+0x978 is the DRIVERCAPS copy, +0x9ac PresentationCaps, bit 2); otherwise 1000. The
-    KMD now sets the bit (driver.c); RenderKm logs the GDI ops it gets and emits an empty
-    buffer (Windows 11's CDD sent none in our runs). Found with dxgkrnl's public PDB:
+    KMD now sets the bit on Windows 8 and later (driver.c, RtlGetVersion); RenderKm logs the GDI
+    ops it gets and emits an empty buffer (Windows 11's CDD sent none in our runs). Not on
+    Windows 7: its CDD would route GDI drawing to RenderKm, which doesn't draw yet. Found with dxgkrnl's public PDB:
     `DxgkGetDriverVersionNoLock` reads adapter+0xbd4, written only in `DXGADAPTER::Initialize`.
 30. **NO_OVERWRITE maps failed on Windows 11** (`Map type 5 -> E_INVALIDARG`, device removed;
     DWM recreated its device ~200 times a minute). VidMm refuses `IgnoreSync` for our VRAM
@@ -421,7 +422,8 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
 
 34. **Result:** Windows 11 24H2 logs on and shows its desktop composed by DWM on our KMD + D3D11
     UMD (`docs/own-driver-win11-desktop.jpg`), and d3d11test runs in a DWM-composed window next
-    to it (`docs/own-driver-win11-desktop-d3d11test.jpg`; readback exact, ~50 frames/s).
+    to it (`docs/own-driver-win11-desktop-d3d11test.jpg`; readback exact, ~50 frames/s, in the
+    user session and in session 0).
     dxgkrnl reports the driver as WDDM 1.1 (KMT version 1105). Still open: the taskbar's
     acrylic background isn't drawn (icons are), the source stays "invisible" in dxgkrnl's view,
     and the screen refresh is a full-screen re-blit (fine at 1024x768, wasteful later).
