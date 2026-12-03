@@ -1,0 +1,720 @@
+/*
+ * DriverEntry, adapter life cycle (PnP, power, interrupts), adapter queries,
+ * child devices, devices and contexts.
+ *
+ * Written from Microsoft's public WDDM documentation (WDK, d3dkmddi.h /
+ * dispmprt.h DDIs). SPDX-License-Identifier: MIT
+ */
+#include "svgakmd.h"
+#include <stdarg.h>
+#include <ntstrsafe.h>
+
+BOOLEAN g_svk_debugcon = TRUE;
+
+/* ------------------------------------------------------------------ */
+/* Logging                                                             */
+/* ------------------------------------------------------------------ */
+
+#define SVK_DEBUGCON_PORT 0x402
+
+void svk_log(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    size_t i;
+
+    va_start(ap, fmt);
+    if (!NT_SUCCESS(RtlStringCbVPrintfA(buf, sizeof(buf), fmt, ap)))
+        buf[sizeof(buf) - 1] = 0;
+    va_end(ap);
+
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "svgavgpu: %s", buf);
+    if (g_svk_debugcon) {
+        static const char prefix[] = "svgavgpu: ";
+        for (i = 0; prefix[i]; i++)
+            WRITE_PORT_UCHAR((PUCHAR)SVK_DEBUGCON_PORT, (UCHAR)prefix[i]);
+        for (i = 0; buf[i]; i++)
+            WRITE_PORT_UCHAR((PUCHAR)SVK_DEBUGCON_PORT, (UCHAR)buf[i]);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* PnP / power                                                         */
+/* ------------------------------------------------------------------ */
+
+static NTSTATUS APIENTRY SvkAddDevice(const PDEVICE_OBJECT Pdo, PVOID *MiniportDeviceContext)
+{
+    SVK_ADAPTER *a;
+
+    if (Pdo == NULL || MiniportDeviceContext == NULL)
+        return STATUS_INVALID_PARAMETER;
+    a = ExAllocatePoolWithTag(NonPagedPool, sizeof(*a), SVK_POOL_TAG);
+    if (a == NULL)
+        return STATUS_NO_MEMORY;
+    RtlZeroMemory(a, sizeof(*a));
+    a->Pdo = Pdo;
+    KeInitializeSpinLock(&a->PendingLock);
+    *MiniportDeviceContext = a;
+    SVK_LOG("AddDevice %p\n", a);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS find_resources(SVK_ADAPTER *a)
+{
+    PCM_RESOURCE_LIST list = a->DeviceInfo.TranslatedResourceList;
+    ULONG f, i, nmem = 0;
+    PHYSICAL_ADDRESS mem[2] = { 0 };
+    ULONG memLen[2] = { 0 };
+
+    if (list == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (f = 0; f < list->Count; f++) {
+        PCM_PARTIAL_RESOURCE_LIST pl = &list->List[f].PartialResourceList;
+        for (i = 0; i < pl->Count; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &pl->PartialDescriptors[i];
+            switch (d->Type) {
+            case CmResourceTypePort:
+                if (a->IoBase == 0)
+                    a->IoBase = (ULONG_PTR)d->u.Port.Start.QuadPart;
+                break;
+            case CmResourceTypeMemory:
+                if (nmem < 2) {
+                    mem[nmem] = d->u.Memory.Start;
+                    memLen[nmem] = d->u.Memory.Length;
+                    nmem++;
+                }
+                break;
+            case CmResourceTypeInterrupt:
+                a->HaveInterrupt = TRUE;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    if (a->IoBase == 0 || nmem < 2) {
+        SVK_LOG("resources: io 0x%llx, %u memory ranges: not an SVGA II device\n",
+                (ULONGLONG)a->IoBase, nmem);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    /* PCI BAR order: BAR1 = VRAM, BAR2 = FIFO. */
+    a->VramPhys = mem[0];
+    a->VramBarSize = memLen[0];
+    a->FifoPhys = mem[1];
+    a->FifoBarSize = memLen[1];
+    SVK_LOG("resources: io 0x%llx vram 0x%llx+0x%x fifo 0x%llx+0x%x irq %u\n",
+            (ULONGLONG)a->IoBase, a->VramPhys.QuadPart, a->VramBarSize,
+            a->FifoPhys.QuadPart, a->FifoBarSize, a->HaveInterrupt);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
+                                        PDXGK_START_INFO DxgkStartInfo,
+                                        PDXGKRNL_INTERFACE DxgkInterface,
+                                        PULONG NumberOfVideoPresentSources,
+                                        PULONG NumberOfChildren)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    NTSTATUS st;
+    ULONG fb, fbStart;
+
+    UNREFERENCED_PARAMETER(DxgkStartInfo);
+    a->Dxgk = *DxgkInterface;
+    st = a->Dxgk.DxgkCbGetDeviceInformation(a->Dxgk.DeviceHandle, &a->DeviceInfo);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = find_resources(a);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    /* If the two memory BARs came in the other order, the device knows. */
+    st = svk_hw_init(a);
+    if (!NT_SUCCESS(st))
+        return st;
+    fbStart = svk_reg_read(a, SVGA_REG_FB_START);
+    fb = (ULONG)a->VramPhys.QuadPart;
+    if (fbStart != 0 && fbStart != fb)
+        SVK_LOG("warning: SVGA_REG_FB_START 0x%x != first memory BAR 0x%x\n", fbStart, fb);
+
+    a->Pending = ExAllocatePoolWithTag(NonPagedPool, sizeof(SVK_PENDING) * SVK_MAX_PENDING,
+                                       SVK_POOL_TAG);
+    if (a->Pending == NULL)
+        return STATUS_NO_MEMORY;
+
+    svk_build_mode_list(a);
+    a->SourceVisible = TRUE;
+    a->Started = TRUE;
+    *NumberOfVideoPresentSources = 1;
+    *NumberOfChildren = 1;
+    SVK_LOG("StartDevice ok: %u modes\n", a->NumModes);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    SVK_LOG("StopDevice\n");
+    svk_hw_shutdown(a);
+    if (a->Pending) {
+        ExFreePoolWithTag(a->Pending, SVK_POOL_TAG);
+        a->Pending = NULL;
+    }
+    a->Started = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkRemoveDevice(const PVOID MiniportDeviceContext)
+{
+    SVK_LOG("RemoveDevice\n");
+    ExFreePoolWithTag(MiniportDeviceContext, SVK_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkDispatchIoRequest(const PVOID MiniportDeviceContext,
+                                              ULONG VidPnSourceId,
+                                              PVIDEO_REQUEST_PACKET VideoRequestPacket)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(VidPnSourceId);
+    UNREFERENCED_PARAMETER(VideoRequestPacket);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkSetPowerState(const PVOID MiniportDeviceContext,
+                                          ULONG DeviceUid,
+                                          DEVICE_POWER_STATE DevicePowerState,
+                                          POWER_ACTION ActionType)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    UNREFERENCED_PARAMETER(ActionType);
+    SVK_LOG("SetPowerState uid 0x%x D%d\n", DeviceUid, (int)DevicePowerState - 1);
+    if (DeviceUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState == PowerDeviceD0 &&
+        a->Started && a->PrimaryValid) {
+        svk_set_scanout(a, a->CurWidth, a->CurHeight, a->CurPitch,
+                        a->PrimaryAddress - (ULONGLONG)a->VramPhys.QuadPart);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkNotifyAcpiEvent(const PVOID MiniportDeviceContext,
+                                            DXGK_EVENT_TYPE EventType, ULONG Event,
+                                            PVOID Argument, PULONG AcpiFlags)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(EventType);
+    UNREFERENCED_PARAMETER(Event);
+    UNREFERENCED_PARAMETER(Argument);
+    UNREFERENCED_PARAMETER(AcpiFlags);
+    return STATUS_SUCCESS;
+}
+
+/* Called at high IRQL before a bugcheck / on reset: give the screen to VGA. */
+static VOID APIENTRY SvkResetDevice(const PVOID MiniportDeviceContext)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    if (a->IoBase) {
+        WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_INDEX_PORT), SVGA_REG_ENABLE);
+        WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_VALUE_PORT), SVGA_REG_ENABLE_DISABLE);
+    }
+}
+
+static VOID APIENTRY SvkUnload(VOID)
+{
+    SVK_LOG("Unload\n");
+}
+
+static NTSTATUS APIENTRY SvkQueryInterface(const PVOID MiniportDeviceContext,
+                                           PQUERY_INTERFACE QueryInterface)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(QueryInterface);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static VOID APIENTRY SvkControlEtwLogging(BOOLEAN Enable, ULONG Flags, UCHAR Level)
+{
+    UNREFERENCED_PARAMETER(Enable);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(Level);
+}
+
+/* ------------------------------------------------------------------ */
+/* Interrupts                                                          */
+/* ------------------------------------------------------------------ */
+
+static BOOLEAN APIENTRY SvkInterruptRoutine(const PVOID MiniportDeviceContext, ULONG MessageNumber)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    ULONG status;
+    UNREFERENCED_PARAMETER(MessageNumber);
+    if (a->IoBase == 0 || !(a->Caps & SVGA_CAP_IRQMASK))
+        return FALSE;
+    /* The line may be shared: only claim it if the device raised it. */
+    status = READ_PORT_ULONG((PULONG)(a->IoBase + SVGA_IRQSTATUS_PORT));
+    if (status == 0)
+        return FALSE;
+    WRITE_PORT_ULONG((PULONG)(a->IoBase + SVGA_IRQSTATUS_PORT), status);
+    return TRUE;
+}
+
+static VOID APIENTRY SvkDpcRoutine(const PVOID MiniportDeviceContext)
+{
+    SVK_ADAPTER *a = MiniportDeviceContext;
+    a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+}
+
+typedef struct _SVK_NOTIFY_CTX {
+    SVK_ADAPTER *Adapter;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
+} SVK_NOTIFY_CTX;
+
+static BOOLEAN svk_notify_sync(PVOID Context)
+{
+    SVK_NOTIFY_CTX *c = Context;
+    c->Adapter->Dxgk.DxgkCbNotifyInterrupt(c->Adapter->Dxgk.DeviceHandle, &c->Data);
+    return TRUE;
+}
+
+/*
+ * Report a finished (or preempted) DMA buffer to the scheduler as if the
+ * GPU had raised an interrupt: DxgkCbNotifyInterrupt must run at the
+ * device's interrupt IRQL, which DxgkCbSynchronizeExecution gives us.
+ */
+void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence)
+{
+    SVK_NOTIFY_CTX c;
+    BOOLEAN ret = FALSE;
+    NTSTATUS st;
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.Adapter = a;
+    if (preempted) {
+        c.Data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        c.Data.DmaPreempted.PreemptionFenceId = preemptFence;
+        c.Data.DmaPreempted.LastCompletedFenceId = fence;
+    } else {
+        a->LastCompletedFence = fence;
+        c.Data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        c.Data.DmaCompleted.SubmissionFenceId = fence;
+    }
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        /* Already at device IRQL (called inside a synchronized routine). */
+        svk_notify_sync(&c);
+    } else {
+        st = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, svk_notify_sync, &c, 0, &ret);
+        if (!NT_SUCCESS(st))
+            SVK_LOG("SynchronizeExecution failed 0x%x (fence %u)\n", st, fence);
+    }
+    {
+        static LONG once;
+        if (InterlockedExchange(&once, 1) == 0)
+            SVK_LOG("first fence %u completed at IRQL %u\n", fence, (ULONG)KeGetCurrentIrql());
+    }
+    a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+}
+
+static NTSTATUS APIENTRY SvkControlInterrupt(const HANDLE hAdapter,
+                                             const DXGK_INTERRUPT_TYPE InterruptType,
+                                             BOOLEAN EnableInterrupt)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    SVK_LOG("ControlInterrupt type %d enable %u\n", (int)InterruptType, EnableInterrupt);
+    /* No vsync interrupt in milestone 1 (no flips are advertised). */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkGetScanLine(const HANDLE hAdapter, DXGKARG_GETSCANLINE *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    /* Virtual display: pretend to be in vertical blank half the time. */
+    a->VsyncCount++;
+    pArg->InVerticalBlank = (a->VsyncCount & 1) != 0;
+    pArg->ScanLine = pArg->InVerticalBlank ? 0 : a->CurHeight / 2;
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Adapter info                                                        */
+/* ------------------------------------------------------------------ */
+
+static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
+                                             const DXGKARG_QUERYADAPTERINFO *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+
+    switch (pArg->Type) {
+    case DXGKQAITYPE_DRIVERCAPS: {
+        DXGK_DRIVERCAPS *caps = pArg->pOutputData;
+        if (pArg->OutputDataSize < sizeof(*caps))
+            return STATUS_BUFFER_TOO_SMALL;
+        RtlZeroMemory(caps, sizeof(*caps));
+        caps->HighestAcceptableAddress.QuadPart = -1;
+        caps->MaxAllocationListSlotId = 16;
+        caps->ApertureSegmentCommitLimit = 0;
+        caps->MaxPointerWidth = 0;          /* software cursor in milestone 1 */
+        caps->MaxPointerHeight = 0;
+        caps->PointerCaps.Value = 0;
+        caps->InterruptMessageNumber = 0;
+        caps->NumberOfSwizzlingRanges = 0;
+        caps->MaxOverlays = 0;
+        caps->GammaRampCaps.Value = 0;
+        caps->PresentationCaps.Value = 0;
+        caps->PresentationCaps.NoScreenToScreenBlt = 1;
+        caps->PresentationCaps.NoOverlapScreenBlt = 1;
+        caps->MaxQueuedFlipOnVSync = 0;
+        caps->FlipCaps.Value = 0;
+        caps->SchedulingCaps.Value = 0;
+        caps->MemoryManagementCaps.Value = 0;
+        caps->MemoryManagementCaps.PagingNode = 0;
+        caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+        caps->WDDMVersion = DXGKDDI_WDDMv1;
+        SVK_LOG("QueryAdapterInfo DRIVERCAPS\n");
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_QUERYSEGMENT: {
+        DXGK_QUERYSEGMENTOUT *out = pArg->pOutputData;
+        if (pArg->OutputDataSize < sizeof(*out))
+            return STATUS_BUFFER_TOO_SMALL;
+        return svk_query_segments(a, out);
+    }
+    case DXGKQAITYPE_UMDRIVERPRIVATE:
+        /* Nothing for a user-mode driver yet (milestone 2). */
+        if (pArg->OutputDataSize < sizeof(ULONG))
+            return STATUS_BUFFER_TOO_SMALL;
+        *(ULONG *)pArg->pOutputData = a->Caps;
+        return STATUS_SUCCESS;
+    default:
+        SVK_LOG("QueryAdapterInfo type %d not supported\n", (int)pArg->Type);
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Child devices: one always-connected virtual monitor                 */
+/* ------------------------------------------------------------------ */
+
+static NTSTATUS APIENTRY SvkQueryChildRelations(const PVOID MiniportDeviceContext,
+                                                PDXGK_CHILD_DESCRIPTOR ChildRelations,
+                                                ULONG ChildRelationsSize)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    /* The array has NumberOfChildren + 1 entries, the last one zeroed. */
+    if (ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR))
+        return STATUS_BUFFER_TOO_SMALL;
+    ChildRelations[0].ChildDeviceType = TypeVideoOutput;
+    ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+    ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_OTHER;
+    ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
+    ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+    ChildRelations[0].AcpiUid = 0;
+    ChildRelations[0].ChildUid = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkQueryChildStatus(const PVOID MiniportDeviceContext,
+                                             PDXGK_CHILD_STATUS ChildStatus,
+                                             BOOLEAN NonDestructiveOnly)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(NonDestructiveOnly);
+    switch (ChildStatus->Type) {
+    case StatusConnection:
+        ChildStatus->HotPlug.Connected = TRUE;
+        return STATUS_SUCCESS;
+    case StatusRotation:
+        ChildStatus->Rotation.Angle = 0;
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
+static NTSTATUS APIENTRY SvkQueryDeviceDescriptor(const PVOID MiniportDeviceContext,
+                                                  ULONG ChildUid,
+                                                  PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(ChildUid);
+    UNREFERENCED_PARAMETER(DeviceDescriptor);
+    /* No EDID yet: Windows falls back to the modes from RecommendMonitorModes. */
+    return STATUS_MONITOR_NO_DESCRIPTOR;
+}
+
+/* ------------------------------------------------------------------ */
+/* Devices and contexts                                                */
+/* ------------------------------------------------------------------ */
+
+#define SVK_DMA_BUFFER_SIZE (64 * 1024)
+
+static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDEVICE *pArg)
+{
+    SVK_DEVICE *d = ExAllocatePoolWithTag(NonPagedPool, sizeof(*d), SVK_POOL_TAG);
+    if (d == NULL)
+        return STATUS_NO_MEMORY;
+    d->Adapter = hAdapter;
+    d->hDevice = pArg->hDevice;
+    pArg->hDevice = d;
+    if (pArg->pInfo) {
+        pArg->pInfo->DmaBufferSize = SVK_DMA_BUFFER_SIZE;
+        pArg->pInfo->DmaBufferSegmentSet = 0;
+        pArg->pInfo->DmaBufferPrivateDataSize = 0;
+        pArg->pInfo->AllocationListSize = 16;
+        pArg->pInfo->PatchLocationListSize = 64;
+    }
+    SVK_LOG("CreateDevice %p\n", d);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkDestroyDevice(const HANDLE hDevice)
+{
+    ExFreePoolWithTag(hDevice, SVK_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkCreateContext(const HANDLE hDevice, DXGKARG_CREATECONTEXT *pArg)
+{
+    SVK_CONTEXT *c = ExAllocatePoolWithTag(NonPagedPool, sizeof(*c), SVK_POOL_TAG);
+    if (c == NULL)
+        return STATUS_NO_MEMORY;
+    c->Device = hDevice;
+    c->NodeOrdinal = pArg->NodeOrdinal;
+    pArg->hContext = c;
+    pArg->ContextInfo.DmaBufferSize = SVK_DMA_BUFFER_SIZE;
+    pArg->ContextInfo.DmaBufferSegmentSet = 0;
+    pArg->ContextInfo.DmaBufferPrivateDataSize = 0;
+    pArg->ContextInfo.AllocationListSize = 16;
+    pArg->ContextInfo.PatchLocationListSize = 64;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkDestroyContext(const HANDLE hContext)
+{
+    ExFreePoolWithTag(hContext, SVK_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Things milestone 1 does not do                                      */
+/* ------------------------------------------------------------------ */
+
+static NTSTATUS APIENTRY SvkAcquireSwizzlingRange(const HANDLE hAdapter, DXGKARG_ACQUIRESWIZZLINGRANGE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkReleaseSwizzlingRange(const HANDLE hAdapter, const DXGKARG_RELEASESWIZZLINGRANGE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkSetPalette(const HANDLE hAdapter, const DXGKARG_SETPALETTE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkSetPointerPosition(const HANDLE hAdapter, const DXGKARG_SETPOINTERPOSITION *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkSetPointerShape(const HANDLE hAdapter, const DXGKARG_SETPOINTERSHAPE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkResetFromTimeout(const HANDLE hAdapter)
+{
+    SVK_ADAPTER *a = hAdapter;
+    KIRQL irql;
+    SVK_LOG("ResetFromTimeout\n");
+    KeAcquireSpinLock(&a->PendingLock, &irql);
+    a->PendingCount = 0;
+    KeReleaseSpinLock(&a->PendingLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkRestartFromTimeout(const HANDLE hAdapter)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    SVK_LOG("RestartFromTimeout\n");
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkEscape(const HANDLE hAdapter, const DXGKARG_ESCAPE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_COLLECTDBGINFO *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkStopCapture(const HANDLE hAdapter, const DXGKARG_STOPCAPTURE *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SvkCreateOverlay(const HANDLE hAdapter, DXGKARG_CREATEOVERLAY *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkUpdateOverlay(const HANDLE hOverlay, const DXGKARG_UPDATEOVERLAY *pArg)
+{
+    UNREFERENCED_PARAMETER(hOverlay);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkFlipOverlay(const HANDLE hOverlay, const DXGKARG_FLIPOVERLAY *pArg)
+{
+    UNREFERENCED_PARAMETER(hOverlay);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkDestroyOverlay(const HANDLE hOverlay)
+{
+    UNREFERENCED_PARAMETER(hOverlay);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkLinkDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
+                                       const PVOID MiniportDeviceContext,
+                                       PLINKED_DEVICE LinkedDevice)
+{
+    UNREFERENCED_PARAMETER(PhysicalDeviceObject);
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(LinkedDevice);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkSetDisplayPrivateDriverFormat(const HANDLE hDevice,
+                                                          DXGKARG_SETDISPLAYPRIVATEDRIVERFORMAT *pArg)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS APIENTRY SvkQueryVidPnHWCapability(const HANDLE hAdapter,
+                                                   DXGKARG_QUERYVIDPNHWCAPABILITY *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    pArg->VidPnHWCaps.DriverRotation = 0;
+    pArg->VidPnHWCaps.DriverScaling = 0;
+    pArg->VidPnHWCaps.DriverCloning = 0;
+    pArg->VidPnHWCaps.DriverColorConvert = 0;
+    pArg->VidPnHWCaps.DriverLinkedAdapaterOutput = 0;
+    pArg->VidPnHWCaps.DriverRemoteDisplay = 0;
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* DriverEntry                                                         */
+/* ------------------------------------------------------------------ */
+
+DRIVER_INITIALIZE DriverEntry;
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    DRIVER_INITIALIZATION_DATA d;
+    NTSTATUS st;
+
+    SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
+
+    RtlZeroMemory(&d, sizeof(d));
+    d.Version = DXGKDDI_INTERFACE_VERSION_WIN7;
+
+    d.DxgkDdiAddDevice = SvkAddDevice;
+    d.DxgkDdiStartDevice = SvkStartDevice;
+    d.DxgkDdiStopDevice = SvkStopDevice;
+    d.DxgkDdiRemoveDevice = SvkRemoveDevice;
+    d.DxgkDdiDispatchIoRequest = SvkDispatchIoRequest;
+    d.DxgkDdiInterruptRoutine = SvkInterruptRoutine;
+    d.DxgkDdiDpcRoutine = SvkDpcRoutine;
+    d.DxgkDdiQueryChildRelations = SvkQueryChildRelations;
+    d.DxgkDdiQueryChildStatus = SvkQueryChildStatus;
+    d.DxgkDdiQueryDeviceDescriptor = SvkQueryDeviceDescriptor;
+    d.DxgkDdiSetPowerState = SvkSetPowerState;
+    d.DxgkDdiNotifyAcpiEvent = SvkNotifyAcpiEvent;
+    d.DxgkDdiResetDevice = SvkResetDevice;
+    d.DxgkDdiUnload = SvkUnload;
+    d.DxgkDdiQueryInterface = SvkQueryInterface;
+    d.DxgkDdiControlEtwLogging = SvkControlEtwLogging;
+
+    d.DxgkDdiQueryAdapterInfo = SvkQueryAdapterInfo;
+    d.DxgkDdiCreateDevice = SvkCreateDevice;
+    d.DxgkDdiCreateAllocation = SvkCreateAllocation;
+    d.DxgkDdiDestroyAllocation = SvkDestroyAllocation;
+    d.DxgkDdiDescribeAllocation = SvkDescribeAllocation;
+    d.DxgkDdiGetStandardAllocationDriverData = SvkGetStandardAllocationDriverData;
+    d.DxgkDdiAcquireSwizzlingRange = SvkAcquireSwizzlingRange;
+    d.DxgkDdiReleaseSwizzlingRange = SvkReleaseSwizzlingRange;
+    d.DxgkDdiPatch = SvkPatch;
+    d.DxgkDdiSubmitCommand = SvkSubmitCommand;
+    d.DxgkDdiPreemptCommand = SvkPreemptCommand;
+    d.DxgkDdiBuildPagingBuffer = SvkBuildPagingBuffer;
+    d.DxgkDdiSetPalette = SvkSetPalette;
+    d.DxgkDdiSetPointerPosition = SvkSetPointerPosition;
+    d.DxgkDdiSetPointerShape = SvkSetPointerShape;
+    d.DxgkDdiResetFromTimeout = SvkResetFromTimeout;
+    d.DxgkDdiRestartFromTimeout = SvkRestartFromTimeout;
+    d.DxgkDdiEscape = SvkEscape;
+    d.DxgkDdiCollectDbgInfo = SvkCollectDbgInfo;
+    d.DxgkDdiQueryCurrentFence = SvkQueryCurrentFence;
+    d.DxgkDdiIsSupportedVidPn = SvkIsSupportedVidPn;
+    d.DxgkDdiRecommendFunctionalVidPn = SvkRecommendFunctionalVidPn;
+    d.DxgkDdiEnumVidPnCofuncModality = SvkEnumVidPnCofuncModality;
+    d.DxgkDdiSetVidPnSourceAddress = SvkSetVidPnSourceAddress;
+    d.DxgkDdiSetVidPnSourceVisibility = SvkSetVidPnSourceVisibility;
+    d.DxgkDdiCommitVidPn = SvkCommitVidPn;
+    d.DxgkDdiUpdateActiveVidPnPresentPath = SvkUpdateActiveVidPnPresentPath;
+    d.DxgkDdiRecommendMonitorModes = SvkRecommendMonitorModes;
+    d.DxgkDdiRecommendVidPnTopology = SvkRecommendVidPnTopology;
+    d.DxgkDdiGetScanLine = SvkGetScanLine;
+    d.DxgkDdiStopCapture = SvkStopCapture;
+    d.DxgkDdiControlInterrupt = SvkControlInterrupt;
+    d.DxgkDdiCreateOverlay = SvkCreateOverlay;
+
+    d.DxgkDdiDestroyDevice = SvkDestroyDevice;
+    d.DxgkDdiOpenAllocation = SvkOpenAllocation;
+    d.DxgkDdiCloseAllocation = SvkCloseAllocation;
+    d.DxgkDdiRender = SvkRender;
+    d.DxgkDdiPresent = SvkPresent;
+
+    d.DxgkDdiUpdateOverlay = SvkUpdateOverlay;
+    d.DxgkDdiFlipOverlay = SvkFlipOverlay;
+    d.DxgkDdiDestroyOverlay = SvkDestroyOverlay;
+
+    d.DxgkDdiCreateContext = SvkCreateContext;
+    d.DxgkDdiDestroyContext = SvkDestroyContext;
+
+    d.DxgkDdiLinkDevice = SvkLinkDevice;
+    d.DxgkDdiSetDisplayPrivateDriverFormat = SvkSetDisplayPrivateDriverFormat;
+
+    d.DxgkDdiQueryVidPnHWCapability = SvkQueryVidPnHWCapability;
+
+    st = DxgkInitialize(DriverObject, RegistryPath, &d);
+    SVK_LOG("DxgkInitialize -> 0x%08x\n", st);
+    return st;
+}

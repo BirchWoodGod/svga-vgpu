@@ -1,0 +1,283 @@
+/*
+ * Present, patching and the milestone-1 "GPU": DMA buffers hold SVK_CMD_*
+ * packets; DxgkDdiPatch resolves allocation addresses into a pending record
+ * keyed by the submission fence; DxgkDdiSubmitCommand runs it on the CPU and
+ * reports the fence done.
+ *
+ * Written from Microsoft's public WDDM scheduling documentation.
+ * SPDX-License-Identifier: MIT
+ */
+#include "svgakmd.h"
+
+/* ------------------------------------------------------------------ */
+/* Present (GDI/CDD blts from shadow surface to primary)               */
+/* ------------------------------------------------------------------ */
+
+static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG index)
+{
+    const SVK_ALLOCATION *alloc = al->hDeviceSpecificAllocation;
+    RtlZeroMemory(s, sizeof(*s));
+    s->AllocIndex = index;
+    if (alloc) {
+        s->Pitch = alloc->Info.Pitch;
+        s->Bpp = alloc->Info.Bpp;
+        s->Width = alloc->Info.Width;
+        s->Height = alloc->Info.Height;
+    }
+}
+
+NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
+{
+    SVK_CMD_BLT *cmd = pArg->pDmaBuffer;
+    ULONG nrects = pArg->SubRectCnt;
+    ULONG size;
+    D3DDDI_PATCHLOCATIONLIST *pl = pArg->pPatchLocationListOut;
+    UNREFERENCED_PARAMETER(hContext);
+
+    if (!pArg->Flags.Blt && !pArg->Flags.ColorFill) {
+        SVK_LOG("Present: flags 0x%x not supported\n", pArg->Flags.Value);
+        return STATUS_NOT_SUPPORTED;
+    }
+    size = sizeof(SVK_CMD_BLT) + nrects * sizeof(RECT);
+    if (size > SVK_PENDING_BYTES - 64)
+        return STATUS_INVALID_PARAMETER;
+    if (pArg->DmaSize < size || pArg->PatchLocationListOutSize < 2)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->Hdr.Op = pArg->Flags.ColorFill ? SVK_OP_COLORFILL : SVK_OP_BLT;
+    cmd->Hdr.Size = size;
+    if (pArg->Flags.Blt)
+        fill_surf(&cmd->Src, &pArg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX],
+                  DXGK_PRESENT_SOURCE_INDEX);
+    fill_surf(&cmd->Dst, &pArg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX],
+              DXGK_PRESENT_DESTINATION_INDEX);
+    cmd->SrcRect = pArg->SrcRect;
+    cmd->DstRect = pArg->DstRect;
+    cmd->Color = pArg->Color;
+    cmd->NumRects = nrects;
+    if (nrects)
+        RtlCopyMemory(cmd + 1, pArg->pDstSubRects, nrects * sizeof(RECT));
+
+    /*
+     * Patch locations tell the memory manager which allocations this buffer
+     * uses. Our Patch resolves addresses through AllocIndex instead of the
+     * patch offsets, so it doesn't matter where in the DMA buffer we are.
+     */
+    RtlZeroMemory(pl, 2 * sizeof(*pl));
+    if (pArg->Flags.Blt) {
+        pl[0].AllocationIndex = DXGK_PRESENT_SOURCE_INDEX;
+        pl[0].PatchOffset = (UINT)FIELD_OFFSET(SVK_CMD_BLT, Src.Address);
+        pl++;
+    }
+    pl[0].AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX;
+    pl[0].PatchOffset = (UINT)FIELD_OFFSET(SVK_CMD_BLT, Dst.Address);
+    pl++;
+    pArg->pPatchLocationListOut = pl;
+    pArg->pDmaBuffer = (PUCHAR)pArg->pDmaBuffer + size;
+    return STATUS_SUCCESS;
+}
+
+/* Only a user-mode driver sends Render; we don't have one yet. */
+NTSTATUS APIENTRY SvkRender(const HANDLE hContext, DXGKARG_RENDER *pArg)
+{
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* ------------------------------------------------------------------ */
+/* Patch: resolve addresses, queue a pending record                    */
+/* ------------------------------------------------------------------ */
+
+static void resolve_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *list, UINT n)
+{
+    s->Address = 0;
+    if (s->AllocIndex >= n || list[s->AllocIndex].SegmentId == 0) {
+        SVK_LOG("Patch: allocation %u not in a segment\n", s->AllocIndex);
+        return;
+    }
+    s->Address = (ULONGLONG)list[s->AllocIndex].PhysicalAddress.QuadPart;
+}
+
+/* Fill in segment addresses in our copy of the submitted commands. */
+static void resolve(UCHAR *data, ULONG bytes, const DXGK_ALLOCATIONLIST *list, UINT n)
+{
+    ULONG off = 0;
+    while (off + sizeof(SVK_CMD_HDR) <= bytes) {
+        SVK_CMD_HDR *h = (SVK_CMD_HDR *)(data + off);
+        if (h->Size < sizeof(SVK_CMD_HDR) || off + h->Size > bytes)
+            break;
+        if (h->Op == SVK_OP_BLT || h->Op == SVK_OP_COLORFILL) {
+            SVK_CMD_BLT *c = (SVK_CMD_BLT *)h;
+            if (h->Op == SVK_OP_BLT)
+                resolve_surf(&c->Src, list, n);
+            resolve_surf(&c->Dst, list, n);
+        }
+        off += h->Size;
+    }
+}
+
+NTSTATUS APIENTRY SvkPatch(const HANDLE hAdapter, const DXGKARG_PATCH *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    PUCHAR buf = pArg->pDmaBuffer;
+    UINT start = pArg->DmaBufferSubmissionStartOffset, end = pArg->DmaBufferSubmissionEndOffset;
+    SVK_PENDING *p;
+    KIRQL irql;
+    ULONG bytes = end - start;
+
+    if (bytes > SVK_PENDING_BYTES) {
+        SVK_LOG("Patch: submission of %u bytes too large\n", bytes);
+        bytes = 0;
+    }
+    KeAcquireSpinLock(&a->PendingLock, &irql);
+    if (a->PendingCount >= SVK_MAX_PENDING) {
+        KeReleaseSpinLock(&a->PendingLock, irql);
+        SVK_LOG("Patch: pending ring full (fence %u)\n", pArg->SubmissionFenceId);
+        return STATUS_SUCCESS;
+    }
+    p = &a->Pending[(a->PendingHead + a->PendingCount) % SVK_MAX_PENDING];
+    p->FenceId = pArg->SubmissionFenceId;
+    p->Bytes = bytes;
+    if (bytes) {
+        RtlCopyMemory(p->Data, buf + start, bytes);
+        resolve(p->Data, bytes, pArg->pAllocationList, pArg->AllocationListSize);
+    }
+    a->PendingCount++;
+    KeReleaseSpinLock(&a->PendingLock, irql);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Execution                                                           */
+/* ------------------------------------------------------------------ */
+
+static PUCHAR surf_ptr(SVK_ADAPTER *a, const SVK_SURF_REF *s, LONG x, LONG y)
+{
+    ULONGLONG off;
+    if (s->Address < (ULONGLONG)a->VramPhys.QuadPart)
+        return NULL;
+    off = s->Address - (ULONGLONG)a->VramPhys.QuadPart + (ULONGLONG)y * s->Pitch + (ULONGLONG)x * 4;
+    if (off >= a->VramSize)
+        return NULL;
+    return a->Vram + off;
+}
+
+static BOOLEAN clip_rect(const SVK_SURF_REF *s, RECT *r)
+{
+    if (r->left < 0) r->left = 0;
+    if (r->top < 0) r->top = 0;
+    if (s->Width && r->right > (LONG)s->Width) r->right = (LONG)s->Width;
+    if (s->Height && r->bottom > (LONG)s->Height) r->bottom = (LONG)s->Height;
+    return r->right > r->left && r->bottom > r->top;
+}
+
+static void exec_rect(SVK_ADAPTER *a, const SVK_CMD_BLT *c, RECT d)
+{
+    LONG y, w, h, dx, dy;
+    BOOLEAN toPrimary;
+
+    /* Sub-rects are in destination coordinates; source is offset alike. */
+    dx = c->SrcRect.left - c->DstRect.left;
+    dy = c->SrcRect.top - c->DstRect.top;
+    if (!clip_rect(&c->Dst, &d))
+        return;
+    w = d.right - d.left;
+    h = d.bottom - d.top;
+    for (y = 0; y < h; y++) {
+        PUCHAR dst = surf_ptr(a, &c->Dst, d.left, d.top + y);
+        if (dst == NULL || dst + (SIZE_T)w * 4 > a->Vram + a->VramSize)
+            return;
+        if (c->Hdr.Op == SVK_OP_BLT) {
+            PUCHAR src = surf_ptr(a, &c->Src, d.left + dx, d.top + dy + y);
+            if (src == NULL || src + (SIZE_T)w * 4 > a->Vram + a->VramSize)
+                return;
+            RtlMoveMemory(dst, src, (SIZE_T)w * 4);
+        } else {
+            LONG x;
+            for (x = 0; x < w; x++)
+                ((PULONG)dst)[x] = c->Color;
+        }
+    }
+    toPrimary = a->PrimaryValid && c->Dst.Address == a->PrimaryAddress;
+    if (toPrimary && a->SourceVisible)
+        svk_update_rect(a, d.left, d.top, w, h);
+}
+
+void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
+{
+    ULONG off = 0;
+    while (off + sizeof(SVK_CMD_HDR) <= bytes) {
+        const SVK_CMD_HDR *h = (const SVK_CMD_HDR *)(data + off);
+        if (h->Size < sizeof(SVK_CMD_HDR) || off + h->Size > bytes)
+            break;
+        switch (h->Op) {
+        case SVK_OP_NOP:
+            break;
+        case SVK_OP_BLT:
+        case SVK_OP_COLORFILL: {
+            const SVK_CMD_BLT *c = (const SVK_CMD_BLT *)h;
+            const RECT *rects = (const RECT *)(c + 1);
+            ULONG i;
+            if (sizeof(*c) + c->NumRects * sizeof(RECT) > h->Size)
+                break;
+            if (c->NumRects == 0)
+                exec_rect(a, c, c->DstRect);
+            for (i = 0; i < c->NumRects; i++)
+                exec_rect(a, c, rects[i]);
+            break;
+        }
+        default:
+            SVK_LOG("execute: unknown op 0x%x\n", h->Op);
+            break;
+        }
+        off += h->Size;
+    }
+}
+
+NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    KIRQL irql;
+
+    a->LastSubmittedFence = pArg->SubmissionFenceId;
+    if (!pArg->Flags.Paging) {
+        /* Run every pending record up to and including this fence. */
+        for (;;) {
+            SVK_PENDING *p = NULL;
+            KeAcquireSpinLock(&a->PendingLock, &irql);
+            if (a->PendingCount) {
+                p = &a->Pending[a->PendingHead];
+                if ((INT)(p->FenceId - pArg->SubmissionFenceId) > 0)
+                    p = NULL;
+            }
+            KeReleaseSpinLock(&a->PendingLock, irql);
+            if (p == NULL)
+                break;
+            svk_execute(a, p->Data, p->Bytes);
+            KeAcquireSpinLock(&a->PendingLock, &irql);
+            a->PendingHead = (a->PendingHead + 1) % SVK_MAX_PENDING;
+            a->PendingCount--;
+            KeReleaseSpinLock(&a->PendingLock, irql);
+        }
+    }
+    /* Paging buffers already ran in BuildPagingBuffer. */
+    svk_complete_fence(a, pArg->SubmissionFenceId, FALSE, 0);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkPreemptCommand(const HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    /* Everything submitted has already completed. */
+    svk_complete_fence(a, a->LastCompletedFence, TRUE, pArg->PreemptionFenceId);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkQueryCurrentFence(const HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    pArg->CurrentFence = a->LastCompletedFence;
+    return STATUS_SUCCESS;
+}

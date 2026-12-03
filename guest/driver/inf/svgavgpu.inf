@@ -1,0 +1,60 @@
+; svgavgpu.inf - svga-vgpu guest display driver (our own WDDM 1.1 miniport)
+; for the VMware SVGA II virtual device (PCI 15AD:0405) as emulated by
+; QEMU's vmvga. Written for this project; see docs/own-driver.md.
+;
+; Milestone 1: kernel-mode driver only (display, modes, GDI/desktop).
+; No user-mode D3D driver yet, so DWM/Aero and Direct3D are unavailable.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 12/02/2026,0.1.0.1
+CatalogFile = svgavgpu.cat
+
+[DestinationDirs]
+DefaultDestDir      = 12
+SvgaVgpu.Miniport   = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+svgavgpu.sys = 1
+
+[Manufacturer]
+%Provider% = SvgaVgpu, NTamd64
+
+[SvgaVgpu.NTamd64]
+%DeviceName% = SvgaVgpu_Inst, PCI\VEN_15AD&DEV_0405
+
+[SvgaVgpu_Inst]
+FeatureScore = F8
+CopyFiles    = SvgaVgpu.Miniport
+AddReg       = SvgaVgpu_SoftwareDeviceSettings
+
+[SvgaVgpu.Miniport]
+svgavgpu.sys
+
+[SvgaVgpu_SoftwareDeviceSettings]
+HKR,, VideoDebugLevel,         %REG_DWORD%, 0
+HKR,, MinimumBitsPerPixel,     %REG_DWORD%, 32
+
+[SvgaVgpu_Inst.Services]
+AddService = svgavgpu, 0x00000002, SvgaVgpu_Service
+
+[SvgaVgpu_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 0               ; SERVICE_ERROR_IGNORE
+ServiceBinary = %12%\svgavgpu.sys
+LoadOrderGroup = Video
+
+[Strings]
+Provider    = "svga-vgpu project"
+DiskName    = "svga-vgpu driver disk"
+DeviceName  = "svga-vgpu Display Adapter (SVGA II)"
+ServiceName = "svga-vgpu display miniport"
+REG_DWORD   = 0x00010001

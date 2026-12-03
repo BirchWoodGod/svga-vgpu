@@ -1,0 +1,248 @@
+/*
+ * svga-vgpu guest display driver: WDDM 1.1 kernel-mode miniport for the
+ * VMware SVGA II virtual device (QEMU vmvga).
+ *
+ * Written from scratch for this project from Microsoft's public WDK
+ * documentation and the SVGA II protocol headers published with Mesa (MIT).
+ * See docs/own-driver.md.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <ntddk.h>
+#include <dispmprt.h>
+#include <d3dkmddi.h>
+
+#include "svga_reg.h"
+
+#define SVK_POOL_TAG 'kvgS'
+
+/* ------------------------------------------------------------------ */
+/* Debug output                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * svk_log() goes to DbgPrintEx (a kernel debugger, if attached) and, when
+ * g_svk_debugcon is set, to I/O port 0x402: QEMU's isa-debugcon device
+ * (`-device isa-debugcon,iobase=0x402,chardev=...`) writes it straight to a
+ * host file. No UART set-up, and no conflict with Windows' serial driver.
+ */
+void svk_log(const char *fmt, ...);
+extern BOOLEAN g_svk_debugcon;
+
+#define SVK_LOG(...) svk_log(__VA_ARGS__)
+
+/* ------------------------------------------------------------------ */
+/* Our allocation description (allocation private driver data)         */
+/* ------------------------------------------------------------------ */
+
+typedef enum _SVK_ALLOC_TYPE {
+    SVK_ALLOC_PRIMARY = 1, /* D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE */
+    SVK_ALLOC_SHADOW  = 2, /* D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE */
+    SVK_ALLOC_STAGING = 3, /* D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE */
+    SVK_ALLOC_GENERIC = 4, /* from our UMD (later milestones) */
+} SVK_ALLOC_TYPE;
+
+/* Passed between GetStandardAllocationDriverData and CreateAllocation. */
+typedef struct _SVK_ALLOC_INFO {
+    ULONG Magic;          /* SVK_ALLOC_MAGIC */
+    ULONG Type;           /* SVK_ALLOC_TYPE */
+    ULONG Width;
+    ULONG Height;
+    ULONG Pitch;          /* bytes per line */
+    ULONG Bpp;            /* bits per pixel */
+    D3DDDIFORMAT Format;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId;
+    D3DDDI_RATIONAL RefreshRate;
+    ULONG Size;           /* bytes */
+} SVK_ALLOC_INFO;
+
+#define SVK_ALLOC_MAGIC 0x53564b41 /* 'SVKA' */
+
+/* The driver's allocation object (DXGK_ALLOCATIONINFO.hAllocation). */
+typedef struct _SVK_ALLOCATION {
+    SVK_ALLOC_INFO Info;
+    /* Last known segment placement (from SetVidPnSourceAddress/patching). */
+    UINT SegmentId;
+    PHYSICAL_ADDRESS SegmentAddress;
+} SVK_ALLOCATION;
+
+/* ------------------------------------------------------------------ */
+/* Commands in our DMA buffers                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The "GPU" engine of milestone 1 is the CPU: DMA buffers carry these
+ * packets, DxgkDdiPatch resolves allocation addresses into a pending
+ * submission record, and DxgkDdiSubmitCommand executes it (copies within
+ * VRAM, then SVGA FIFO updates for the screen). The SVGA3D path replaces
+ * this from milestone 2 on.
+ */
+enum {
+    SVK_OP_NOP = 0x53560000,
+    SVK_OP_BLT,
+    SVK_OP_COLORFILL,
+};
+
+typedef struct _SVK_SURF_REF {
+    ULONGLONG Address;    /* filled in by DxgkDdiPatch: segment address */
+    ULONG AllocIndex;     /* index into the DMA buffer's allocation list */
+    ULONG Pitch;
+    ULONG Bpp;
+    ULONG Width;
+    ULONG Height;
+} SVK_SURF_REF;
+
+typedef struct _SVK_CMD_HDR {
+    ULONG Op;
+    ULONG Size;           /* bytes, including this header */
+} SVK_CMD_HDR;
+
+typedef struct _SVK_CMD_BLT {
+    SVK_CMD_HDR Hdr;
+    SVK_SURF_REF Src;
+    SVK_SURF_REF Dst;
+    RECT SrcRect;
+    RECT DstRect;
+    ULONG Color;          /* COLORFILL */
+    ULONG NumRects;       /* followed by NumRects RECTs (dst sub-rects) */
+} SVK_CMD_BLT;
+
+/* A resolved submission waiting for DxgkDdiSubmitCommand. */
+#define SVK_MAX_PENDING 64
+#define SVK_PENDING_BYTES 4096
+
+typedef struct _SVK_PENDING {
+    UINT FenceId;
+    ULONG Bytes;
+    UCHAR Data[SVK_PENDING_BYTES];
+} SVK_PENDING;
+
+/* ------------------------------------------------------------------ */
+/* Adapter state                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct _SVK_MODE {
+    ULONG Width;
+    ULONG Height;
+} SVK_MODE;
+
+#define SVK_MAX_MODES 32
+
+typedef struct _SVK_ADAPTER {
+    PDEVICE_OBJECT Pdo;
+    DXGKRNL_INTERFACE Dxgk;
+    DXGK_DEVICE_INFO DeviceInfo;
+    BOOLEAN Started;
+
+    /* PCI resources */
+    ULONG_PTR IoBase;            /* BAR0: index/value ports */
+    PHYSICAL_ADDRESS VramPhys;   /* BAR1: VRAM (framebuffer) */
+    ULONG VramBarSize;
+    PHYSICAL_ADDRESS FifoPhys;   /* BAR2: command FIFO */
+    ULONG FifoBarSize;
+    BOOLEAN HaveInterrupt;
+
+    /* SVGA device */
+    ULONG SvgaId;
+    ULONG Caps;
+    ULONG Caps2;
+    ULONG FifoCaps;
+    ULONG VramSize;              /* SVGA_REG_VRAM_SIZE */
+    ULONG FbSize;                /* SVGA_REG_FB_SIZE */
+    ULONG FifoSize;              /* SVGA_REG_MEM_SIZE */
+    ULONG MaxWidth;
+    ULONG MaxHeight;
+    volatile ULONG *Fifo;        /* mapped BAR2 */
+    PUCHAR Vram;                 /* mapped BAR1 (cached, see vram mapping note) */
+    KSPIN_LOCK RegLock;          /* index/value port pair */
+    KSPIN_LOCK FifoLock;
+    BOOLEAN ScreenObjects;       /* SVGA_FIFO_CAP_SCREEN_OBJECT(_2) */
+
+    /* Modes and the current scan-out */
+    SVK_MODE Modes[SVK_MAX_MODES];
+    ULONG NumModes;
+    ULONG CurWidth;
+    ULONG CurHeight;
+    ULONG CurPitch;
+    BOOLEAN ScreenDefined;
+    BOOLEAN SourceVisible;
+    ULONGLONG PrimaryAddress;    /* segment address of the visible primary */
+    BOOLEAN PrimaryValid;
+
+    /* Scheduler state */
+    volatile UINT LastSubmittedFence;
+    volatile UINT LastCompletedFence;
+    KSPIN_LOCK PendingLock;
+    SVK_PENDING *Pending;        /* ring of SVK_MAX_PENDING */
+    ULONG PendingHead;
+    ULONG PendingCount;
+    ULONG VsyncCount;
+} SVK_ADAPTER;
+
+typedef struct _SVK_DEVICE {
+    SVK_ADAPTER *Adapter;
+    HANDLE hDevice;
+} SVK_DEVICE;
+
+typedef struct _SVK_CONTEXT {
+    SVK_DEVICE *Device;
+    UINT NodeOrdinal;
+} SVK_CONTEXT;
+
+/* Segment ids (1-based in DXGK). */
+#define SVK_SEGMENT_VRAM 1
+
+/* ------------------------------------------------------------------ */
+/* hw.c                                                                */
+/* ------------------------------------------------------------------ */
+ULONG svk_reg_read(SVK_ADAPTER *a, ULONG index);
+void svk_reg_write(SVK_ADAPTER *a, ULONG index, ULONG value);
+NTSTATUS svk_hw_init(SVK_ADAPTER *a);
+void svk_hw_shutdown(SVK_ADAPTER *a);
+void svk_fifo_write_cmd(SVK_ADAPTER *a, const ULONG *words, ULONG count);
+void svk_fifo_sync(SVK_ADAPTER *a);
+NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
+                         ULONG pitch, ULONGLONG vramOffset);
+void svk_screen_blank(SVK_ADAPTER *a, BOOLEAN blank);
+void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h);
+void svk_vga_mode(SVK_ADAPTER *a);
+
+/* ------------------------------------------------------------------ */
+/* vidpn.c                                                             */
+/* ------------------------------------------------------------------ */
+void svk_build_mode_list(SVK_ADAPTER *a);
+NTSTATUS APIENTRY SvkIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUPPORTEDVIDPN *pArg);
+NTSTATUS APIENTRY SvkRecommendFunctionalVidPn(const HANDLE hAdapter, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const pArg);
+NTSTATUS APIENTRY SvkEnumVidPnCofuncModality(const HANDLE hAdapter, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const pArg);
+NTSTATUS APIENTRY SvkSetVidPnSourceAddress(const HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *pArg);
+NTSTATUS APIENTRY SvkSetVidPnSourceVisibility(const HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEVISIBILITY *pArg);
+NTSTATUS APIENTRY SvkCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *const pArg);
+NTSTATUS APIENTRY SvkUpdateActiveVidPnPresentPath(const HANDLE hAdapter, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *const pArg);
+NTSTATUS APIENTRY SvkRecommendMonitorModes(const HANDLE hAdapter, const DXGKARG_RECOMMENDMONITORMODES *const pArg);
+NTSTATUS APIENTRY SvkRecommendVidPnTopology(const HANDLE hAdapter, const DXGKARG_RECOMMENDVIDPNTOPOLOGY *const pArg);
+
+/* ------------------------------------------------------------------ */
+/* memory.c                                                            */
+/* ------------------------------------------------------------------ */
+NTSTATUS svk_query_segments(SVK_ADAPTER *a, DXGK_QUERYSEGMENTOUT *out);
+NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOCATION *pArg);
+NTSTATUS APIENTRY SvkDestroyAllocation(const HANDLE hAdapter, const DXGKARG_DESTROYALLOCATION *pArg);
+NTSTATUS APIENTRY SvkDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *pArg);
+NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter, DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pArg);
+NTSTATUS APIENTRY SvkOpenAllocation(const HANDLE hDevice, const DXGKARG_OPENALLOCATION *pArg);
+NTSTATUS APIENTRY SvkCloseAllocation(const HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *pArg);
+NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *pArg);
+
+/* ------------------------------------------------------------------ */
+/* present.c                                                           */
+/* ------------------------------------------------------------------ */
+NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg);
+NTSTATUS APIENTRY SvkRender(const HANDLE hContext, DXGKARG_RENDER *pArg);
+NTSTATUS APIENTRY SvkPatch(const HANDLE hAdapter, const DXGKARG_PATCH *pArg);
+NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *pArg);
+NTSTATUS APIENTRY SvkPreemptCommand(const HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *pArg);
+NTSTATUS APIENTRY SvkQueryCurrentFence(const HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *pArg);
+void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT preemptFence);
+void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes);

@@ -51,6 +51,7 @@ More in [docs/how-it-works.md](docs/how-it-works.md).
 | `scripts/win11-vm.sh`, `scripts/qmp.py` | a Windows 11 VM (UEFI, swtpm, unattended install, driver extraction, test jobs) and a QMP helper for screenshots and keys |
 | `guest/win11/` | `autounattend.xml`, first-logon setup and the in-guest test runner |
 | `guest/d3dtest/` | tiny D3D9/D3D11 smoke tests for the guest (clang + lld, no Windows SDK) |
+| `guest/driver/` | **our own guest display driver** (work in progress, no VMware code): WDDM 1.1 kernel-mode miniport for SVGA II, built on Linux with clang + Microsoft's WDK headers; see [docs/own-driver.md](docs/own-driver.md) |
 | `guest/umd-shim/` | our D3D9 user-mode driver shim for the guest: adds vendor formats games need (FOURCC `NULL`, DXT/ATI volume textures) in front of VMware's UMD |
 | `tools/` | debugging: frame-dump → PNG, a D3D9 shader disassembler, a profile report |
 | `docs/` | how it works, guest setup, the fixes, debugging, performance, the Windows 11 plan |

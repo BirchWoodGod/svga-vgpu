@@ -1,0 +1,278 @@
+/*
+ * Video memory: one CPU-visible linear segment covering VRAM (BAR1),
+ * allocations, and the paging operations the memory manager asks for.
+ *
+ * Written from Microsoft's public WDDM memory-management documentation.
+ * SPDX-License-Identifier: MIT
+ */
+#include "svgakmd.h"
+
+#define SVK_PAGING_BUFFER_SIZE (64 * 1024)
+
+/*
+ * Segment 1 = VRAM. Its "GPU" addresses are the BAR1 physical addresses, so
+ * an allocation's segment address minus VramPhys is its VRAM offset (what
+ * the SVGA device calls an offset into SVGA_GMR_FRAMEBUFFER).
+ */
+NTSTATUS svk_query_segments(SVK_ADAPTER *a, DXGK_QUERYSEGMENTOUT *out)
+{
+    if (out->pSegmentDescriptor == NULL) {
+        out->NbSegment = 1;
+        return STATUS_SUCCESS;
+    }
+    if (out->NbSegment < 1)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    RtlZeroMemory(&out->pSegmentDescriptor[0], sizeof(out->pSegmentDescriptor[0]));
+    out->pSegmentDescriptor[0].BaseAddress = a->VramPhys;
+    out->pSegmentDescriptor[0].CpuTranslatedAddress = a->VramPhys;
+    out->pSegmentDescriptor[0].Size = a->VramSize & ~(SIZE_T)(PAGE_SIZE - 1);
+    out->pSegmentDescriptor[0].NbOfBanks = 0;
+    out->pSegmentDescriptor[0].pBankRangeTable = NULL;
+    out->pSegmentDescriptor[0].CommitLimit = out->pSegmentDescriptor[0].Size;
+    out->pSegmentDescriptor[0].Flags.Value = 0;
+    out->pSegmentDescriptor[0].Flags.CpuVisible = 1;
+    out->NbSegment = 1;
+    out->PagingBufferSegmentId = 0;
+    out->PagingBufferSize = SVK_PAGING_BUFFER_SIZE;
+    out->PagingBufferPrivateDataSize = 0;
+    SVK_LOG("QuerySegment: VRAM 0x%llx size 0x%llx\n",
+            a->VramPhys.QuadPart, (ULONGLONG)out->pSegmentDescriptor[0].Size);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Allocations                                                         */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
+                                                     DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pArg)
+{
+    SVK_ALLOC_INFO info;
+    UNREFERENCED_PARAMETER(hAdapter);
+
+    RtlZeroMemory(&info, sizeof(info));
+    info.Magic = SVK_ALLOC_MAGIC;
+    info.Bpp = 32;
+
+    switch (pArg->StandardAllocationType) {
+    case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE: {
+        D3DKMDT_SHAREDPRIMARYSURFACEDATA *p = pArg->pCreateSharedPrimarySurfaceData;
+        info.Type = SVK_ALLOC_PRIMARY;
+        info.Width = p->Width;
+        info.Height = p->Height;
+        info.Format = p->Format;
+        info.SourceId = p->VidPnSourceId;
+        info.RefreshRate = p->RefreshRate;
+        break;
+    }
+    case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE: {
+        D3DKMDT_SHADOWSURFACEDATA *p = pArg->pCreateShadowSurfaceData;
+        info.Type = SVK_ALLOC_SHADOW;
+        info.Width = p->Width;
+        info.Height = p->Height;
+        info.Format = p->Format;
+        p->Pitch = p->Width * 4;
+        break;
+    }
+    case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: {
+        D3DKMDT_STAGINGSURFACEDATA *p = pArg->pCreateStagingSurfaceData;
+        info.Type = SVK_ALLOC_STAGING;
+        info.Width = p->Width;
+        info.Height = p->Height;
+        info.Format = D3DDDIFMT_X8R8G8B8;
+        p->Pitch = p->Width * 4;
+        break;
+    }
+    default:
+        SVK_LOG("GetStandardAllocationDriverData: type %d not supported\n",
+                (int)pArg->StandardAllocationType);
+        return STATUS_NOT_SUPPORTED;
+    }
+    info.Pitch = info.Width * 4;
+    info.Size = info.Pitch * info.Height;
+
+    pArg->ResourcePrivateDriverDataSize = 0;
+    if (pArg->pAllocationPrivateDriverData == NULL) {
+        pArg->AllocationPrivateDriverDataSize = sizeof(SVK_ALLOC_INFO);
+        return STATUS_SUCCESS;
+    }
+    if (pArg->AllocationPrivateDriverDataSize < sizeof(SVK_ALLOC_INFO))
+        return STATUS_BUFFER_TOO_SMALL;
+    RtlCopyMemory(pArg->pAllocationPrivateDriverData, &info, sizeof(info));
+    pArg->AllocationPrivateDriverDataSize = sizeof(SVK_ALLOC_INFO);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkCreateAllocation(const HANDLE hAdapter, DXGKARG_CREATEALLOCATION *pArg)
+{
+    UINT i;
+    UNREFERENCED_PARAMETER(hAdapter);
+
+    for (i = 0; i < pArg->NumAllocations; i++) {
+        DXGK_ALLOCATIONINFO *ai = &pArg->pAllocationInfo[i];
+        SVK_ALLOCATION *alloc;
+        const SVK_ALLOC_INFO *in = ai->pPrivateDriverData;
+
+        if (in == NULL || ai->PrivateDriverDataSize < sizeof(SVK_ALLOC_INFO) ||
+            in->Magic != SVK_ALLOC_MAGIC || in->Size == 0) {
+            SVK_LOG("CreateAllocation: bad private data (size %u)\n", ai->PrivateDriverDataSize);
+            return STATUS_INVALID_PARAMETER;
+        }
+        alloc = ExAllocatePoolWithTag(NonPagedPool, sizeof(*alloc), SVK_POOL_TAG);
+        if (alloc == NULL)
+            return STATUS_NO_MEMORY;
+        RtlZeroMemory(alloc, sizeof(*alloc));
+        alloc->Info = *in;
+
+        ai->hAllocation = alloc;
+        ai->Alignment = PAGE_SIZE;
+        ai->Size = ROUND_TO_PAGES(in->Size);
+        ai->PitchAlignedSize = 0;
+        ai->HintedBank.Value = 0;
+        ai->PreferredSegment.Value = 0;
+        ai->SupportedReadSegmentSet = 1 << (SVK_SEGMENT_VRAM - 1);
+        ai->SupportedWriteSegmentSet = 1 << (SVK_SEGMENT_VRAM - 1);
+        ai->EvictionSegmentSet = 0;
+        ai->MaximumRenamingListLength = 0;
+        ai->Flags.Value = 0;
+        ai->Flags.CpuVisible = 1;
+        ai->pAllocationUsageHint = NULL;
+        ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+        if (in->Type == SVK_ALLOC_PRIMARY) {
+            /* The scan-out surface must not move while it is visible. */
+            ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_MAXIMUM;
+        }
+        SVK_LOG("CreateAllocation: type %u %ux%u pitch %u size 0x%llx -> %p\n",
+                in->Type, in->Width, in->Height, in->Pitch, (ULONGLONG)ai->Size, alloc);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkDestroyAllocation(const HANDLE hAdapter, const DXGKARG_DESTROYALLOCATION *pArg)
+{
+    UINT i;
+    UNREFERENCED_PARAMETER(hAdapter);
+    for (i = 0; i < pArg->NumAllocations; i++)
+        if (pArg->pAllocationList[i])
+            ExFreePoolWithTag(pArg->pAllocationList[i], SVK_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkDescribeAllocation(const HANDLE hAdapter, DXGKARG_DESCRIBEALLOCATION *pArg)
+{
+    SVK_ALLOCATION *alloc = pArg->hAllocation;
+    UNREFERENCED_PARAMETER(hAdapter);
+    pArg->Width = alloc->Info.Width;
+    pArg->Height = alloc->Info.Height;
+    pArg->Format = alloc->Info.Format;
+    pArg->MultisampleMethod.NumSamples = 0;
+    pArg->MultisampleMethod.NumQualityLevels = 0;
+    pArg->RefreshRate = alloc->Info.RefreshRate;
+    pArg->PrivateDriverFormatAttribute = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkOpenAllocation(const HANDLE hDevice, const DXGKARG_OPENALLOCATION *pArg)
+{
+    SVK_DEVICE *d = hDevice;
+    UINT i;
+    for (i = 0; i < pArg->NumAllocations; i++) {
+        DXGK_OPENALLOCATIONINFO *oi = &pArg->pOpenAllocation[i];
+        DXGKARGCB_GETHANDLEDATA hd;
+        RtlZeroMemory(&hd, sizeof(hd));
+        hd.hObject = oi->hAllocation;
+        hd.Type = DXGK_HANDLE_ALLOCATION;
+        /* Our device-specific handle is simply the adapter-wide allocation. */
+        oi->hDeviceSpecificAllocation = d->Adapter->Dxgk.DxgkCbGetHandleData(&hd);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY SvkCloseAllocation(const HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *pArg)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(pArg);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Paging                                                              */
+/* ------------------------------------------------------------------ */
+
+static PUCHAR vram_ptr(SVK_ADAPTER *a, LONGLONG segAddr, SIZE_T len)
+{
+    ULONGLONG off;
+    if ((ULONGLONG)segAddr < (ULONGLONG)a->VramPhys.QuadPart)
+        return NULL;
+    off = (ULONGLONG)segAddr - (ULONGLONG)a->VramPhys.QuadPart;
+    if (off + len > a->VramSize)
+        return NULL;
+    return a->Vram + off;
+}
+
+/*
+ * Milestone 1 executes paging operations on the CPU right here, while the
+ * memory manager builds the paging buffer. That is safe because our
+ * SubmitCommand completes everything synchronously, so no earlier GPU work
+ * is still pending; the paging buffer itself only gets a NOP.
+ */
+NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *pArg)
+{
+    SVK_ADAPTER *a = hAdapter;
+    SVK_CMD_HDR nop;
+
+    if (pArg->DmaSize < sizeof(nop))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
+    switch (pArg->Operation) {
+    case DXGK_OPERATION_TRANSFER: {
+        SIZE_T size = pArg->Transfer.TransferSize;
+        UINT off = pArg->Transfer.TransferOffset;
+        PUCHAR src = NULL, dst = NULL;
+        if (pArg->Transfer.Source.SegmentId == SVK_SEGMENT_VRAM)
+            src = vram_ptr(a, pArg->Transfer.Source.SegmentAddress.QuadPart + off, size);
+        else if (pArg->Transfer.Source.SegmentId == 0 && pArg->Transfer.Source.pMdl) {
+            PUCHAR base = MmGetSystemAddressForMdlSafe(pArg->Transfer.Source.pMdl, NormalPagePriority);
+            if (base)
+                src = base + (SIZE_T)pArg->Transfer.MdlOffset * PAGE_SIZE + (off & (PAGE_SIZE - 1));
+        }
+        if (pArg->Transfer.Destination.SegmentId == SVK_SEGMENT_VRAM)
+            dst = vram_ptr(a, pArg->Transfer.Destination.SegmentAddress.QuadPart + off, size);
+        else if (pArg->Transfer.Destination.SegmentId == 0 && pArg->Transfer.Destination.pMdl) {
+            PUCHAR base = MmGetSystemAddressForMdlSafe(pArg->Transfer.Destination.pMdl, NormalPagePriority);
+            if (base)
+                dst = base + (SIZE_T)pArg->Transfer.MdlOffset * PAGE_SIZE + (off & (PAGE_SIZE - 1));
+        }
+        if (src == NULL || dst == NULL) {
+            SVK_LOG("paging transfer: seg %u -> seg %u size 0x%llx: cannot map\n",
+                    pArg->Transfer.Source.SegmentId, pArg->Transfer.Destination.SegmentId,
+                    (ULONGLONG)size);
+            return STATUS_INVALID_PARAMETER;
+        }
+        RtlCopyMemory(dst, src, size);
+        break;
+    }
+    case DXGK_OPERATION_FILL: {
+        PULONG p = (PULONG)vram_ptr(a, pArg->Fill.Destination.SegmentAddress.QuadPart,
+                                    pArg->Fill.FillSize);
+        SIZE_T n;
+        if (pArg->Fill.Destination.SegmentId != SVK_SEGMENT_VRAM || p == NULL)
+            return STATUS_INVALID_PARAMETER;
+        for (n = 0; n < pArg->Fill.FillSize / 4; n++)
+            p[n] = pArg->Fill.FillPattern;
+        break;
+    }
+    case DXGK_OPERATION_DISCARD_CONTENT:
+        break;
+    default:
+        SVK_LOG("BuildPagingBuffer: operation %d not supported\n", (int)pArg->Operation);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    nop.Op = SVK_OP_NOP;
+    nop.Size = sizeof(nop);
+    RtlCopyMemory(pArg->pDmaBuffer, &nop, sizeof(nop));
+    pArg->pDmaBuffer = (PUCHAR)pArg->pDmaBuffer + sizeof(nop);
+    return STATUS_SUCCESS;
+}

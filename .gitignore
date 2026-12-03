@@ -6,3 +6,5 @@ guest/umd-shim/out*/
 __pycache__/
 /vm/
 guest/d3dtest/out/
+/cache/
+guest/driver/out/
