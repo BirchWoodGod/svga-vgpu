@@ -23,6 +23,7 @@ qemu-vmvga v1.03.
 | 0014 | (opt-in) Windows 10/11 D3D11 stuck at 10level9: VMware's D3D10/11 UMD offers no feature level ≥ 10_0 | six DXFMT devcaps (R32G32B32_*, R8G8_B8G8, G8R8_G8B8) below VMware's values because DXVK doesn't confirm them; `VMVGA_DEVCAP_OVERRIDE` reports chosen values. Claims support the host lacks (docs/windows11.md) |
 | 0015 | (diagnostic, active only with 0014's overrides) no way to tell whether a guest program really uses one of the formats 0014 only pretends to support | the first surface defined in each overridden format (and the first 3D one) is reported on stderr: `VMVGA: guest uses overridden format N (devcap M) ...`. Unigine Heaven 4.0 and Valley 1.0 (D3D11, and D3D9 through the DX path) trigger none (docs/windows11.md, "Real workloads") |
 | 0016 | Windows 11, Unigine Heaven/Valley in **D3D9**: no sky (flat grey-white), distant scenes washed out | a D3D9 `Clear` of a float or 64/128-bit render target (A16B16G16R16F, A32B32G32R32F, R16F, G16R16F, R32F, A16B16G16R16) did nothing: vmvga mirrors each clear into its CPU shadow first, and that colour packer only knew normalized formats of ≤ 4 bytes, so the whole clear was dropped. Heaven clears its HDR buffer (A16B16G16R16F) to the sky colour each frame; without it the sky kept last frame's value and the scattering passes added up to white. Both driver modes (VMware's 9.17 D3D9 driver sends `SVGA_3D_CMD_CLEAR` in WDDM 1.3 too). Test: `guest/d3dtest/cleartest.c` (docs/windows11.md) |
+| 0017 | Windows 11, driver 9.17 in **WDDM 2.0** mode: Code 43 (dxgkrnl: "does not support FlipOnVSyncMmIo cap") | the miniport reports FlipOnVSyncMmIo only with its high-priority command queue (`SVGA_CAP_HP_CMD_QUEUE` + guestinfo `svga.wddm.enableHPQueue`), which submits on command-buffer context 1; vmvga only had context 0 (boot hang). Adds context 1 as a second queue serviced ahead of context 0. Opt-in: `VMVGA_HP_QUEUE=1` (`WIN11_WDDM2=1`). Test: dxdiag WDDM 2.0 / DDI 11.3, d3d11test, Heaven (docs/windows11.md) |
 
 How 0005–0007 were found, as an example of the method: dump every render
 target of a frame → G-buffer correct → snapshot after each later pass →
@@ -35,7 +36,8 @@ empty → log volume uploads → the upload was rejected, and why.
 - Guest S3 resume crashes QEMU (disable guest sleep).
 - Windows 11 with driver 9.17: D3D11 at feature level 11_0 needs the opt-in
   0012–0014 settings (`WIN11_D3D11=1`), which claim VIDEO_BLT and six formats
-  vmvga/DXVK don't really support; WDDM 2.0 mode still fails with Code 43.
+  vmvga/DXVK don't really support. WDDM 2.0 mode works with patch 0017's
+  opt-in HP command queue (`WIN11_WDDM2=1`); without it, Code 43.
   See docs/windows11.md.
 - `VMVGA_FPS` and the frame inspector trigger only on `SURFACE_STRETCHBLT`
   presents (Windows 7 / driver 7.14); with driver 9.17 on Windows 11 neither

@@ -23,6 +23,7 @@ host, QEMU 11.1.1 + vmvga v1.03 + patches 0001–0014 (0016 since 2026-12-02), `
 | D3D11, default settings | Only feature level 9_3 (dxdiag: DDI 9Ex, WDDM 1.1, FL 9_3/9_2/9_1). |
 | D3D11 with `WIN11_D3D11=1` (patches 0012–0014, opt-in) | **Feature level 11_0 on "VMware SVGA 3D"**: dxdiag *WDDM 1.3, DDI 11.2, feature levels 11_0, 10_1, 10_0, 9_3, 9_2, 9_1*; `d3d11test` compiles SM 4.0 shaders, draws, reads back the right pixels. D3D9 still works in that mode. Details below. |
 | Real workloads: Unigine Heaven 4.0, Valley 1.0 (D3D11 and D3D9, `WIN11_D3D11=1`) | **Run, no crashes.** D3D11 correct incl. tessellation: Heaven 42.5 fps, Valley 28.7 (1024×768 medium). D3D9 46.7 / 36.7; its missing sky was a vmvga clear bug, fixed by patch 0016. See "Real workloads" below. |
+| WDDM 2.0 with `WIN11_WDDM2=1` (patch 0017, opt-in, 2026-12-02) | **Works**: no more Code 43; dxdiag *WDDM 2.0, DDI 11.3*, FL 11_0; d3d11test and d3d9test correct, Heaven D3D11 and D3D9 run through. See "WDDM 2.0 Code 43" below. |
 | QEMU stability | Crashed once (SIGSEGV in `qmp_screendump`) while the guest switched modes during setup: fixed in **patch 0011**. 55 screenshots through a boot afterwards: no crash. |
 
 ![D3D11 test on Windows 11](win11-d3d11test.jpg)
@@ -43,9 +44,10 @@ D3D10/11 `UserModeDriverName` slots) and by disassembling the driver.
    `MAX_FORCED_SAMPLE_COUNT`, config keys on by default. vmvga doesn't set
    VIDEO_BLT (it implements none of the video commands behind it).
    **Patch 0013** `VMVGA_CAP2_EXTRA=0x10000` adds it.
-   - WDDM 2.0 then fails with **Code 43** after start (still open; vmvga
-     sees no bad commands, verbose miniport logging shows nothing before
-     `unloaded`, and it happens without the shim and with the fixed devcaps).
+   - WDDM 2.0 then failed with **Code 43** after start: dxgkrnl wants the
+     FlipOnVSyncMmIo flip cap, which the driver reports only with its HP
+     command queue. Fixed by patch 0017 (opt-in, `WIN11_WDDM2=1`); see
+     "WDDM 2.0 Code 43" below.
    - **WDDM 1.3** works: `VMVGA_GUESTINFO="svga.wddm.enableWDDMv2_0=FALSE;svga.wddm.enableWDDMv1_3=TRUE"`
      (patch 0012). The adapter is OK, dxdiag DDI 11.2, but feature levels
      still 9_x because of 2 and 3.
@@ -90,7 +92,7 @@ only goes up to WDDM 1.2), the UMD config keys `enableDX11DDI`,
 `enable10_1FeatureLevel`, `enable11FeatureLevel`, `enableDX11_1_DDI`
 (no effect on the outcome).
 
-### WDDM 2.0 Code 43 (2026-12-02, paused, work in progress)
+### WDDM 2.0 Code 43: fixed with the HP command queue (2026-12-02, patch 0017, opt-in)
 
 **Root cause (found):** dxgkrnl refuses the adapter, not the device.
 Microsoft-Windows-DxgKrnl-Admin event 549: *Adapter start failed ... status
@@ -112,15 +114,52 @@ as a WDDM 2.0 requirement; this Windows build (26300) enforces it.
 | `svga.wddm.enableDWMVSync=TRUE` (log: "VSync Flip for DWM is on") | 0x34 |
 | `vsyncThread=TRUE; flipImmediateOnHSync=TRUE; ipiLegacySync=TRUE` | 0x74 (adds FlipImmediateOnHSync, so caps are config-derived) |
 | every CAP2 bit (`VMVGA_CAP2_EXTRA=0x1ffff`; log: "Frame Type is on") | 0x34 |
-| SVGA_CAP_HP_CMD_QUEUE (`patches/vmvga-wip/cap-extra-probe.patch`, `VMVGA_CAP_EXTRA=0x20000000`) + `enableHPQueue=TRUE` | not measured: the driver turns its HP queue on, submits on command-buffer **context 1**, vmvga fails it (it only has context 0) and Windows hangs at boot |
+| SVGA_CAP_HP_CMD_QUEUE (`patches/vmvga-wip/cap-extra-probe.patch`, `VMVGA_CAP_EXTRA=0x20000000`) + `enableHPQueue=TRUE`, before 0017 | not measured: the driver turns its HP queue on, submits on command-buffer **context 1**, vmvga fails it (it only had context 0) and Windows hangs at boot |
+| the same with **patch 0017** (`VMVGA_HP_QUEUE=1`) | FlipOnVSyncMmIo present: **adapter starts as WDDM 2.0**, no Code 43, no DxgKrnl 549 |
 
-**Next step:** implement the high-priority command queue in vmvga
-(`SVGA_CB_CONTEXT_1`, `SVGA_CB_CONTEXT_MAX` = 2: a second command-buffer
-queue processed ahead of context 0, as in VMware's protocol and Linux
-vmwgfx), then rerun the HP-queue probe. If the flip caps then include
-0x2, finish it as patch 0017. If they don't, no remaining device input is
-known to set FlipOnVSyncMmIo, and WDDM 2.0 isn't reachable from our layer
-on this Windows build (WDDM 1.3 stays the working mode).
+**Why the HP queue (from the miniport, `vm3dmp.sys` 9.17.11 Win10 build).**
+The DRIVERCAPS code sets `FlipCaps.FlipOnVSyncMmIo` from the config key
+`svga.wddm.flipVSyncMmIo` (on by default) only when three things hold:
+`svga.wddm.directFlip` is on (default), a driver-internal flag (device
+extension +0x48e8) is clear (it is here), and its internal "HP Queue" flag is set. That flag ("WDDM HP Queue is
+on" in its log) needs `SVGA_REG_CAPABILITIES` bit 29
+`SVGA_CAP_HP_CMD_QUEUE` **and** `svga.wddm.enableHPQueue`. Other bits of
+`FlipCaps`: 0x4 FlipInterval from `enableVSync`, 0x8 from
+`flipImmediateMmIo`, 0x1 from `flipVSyncNoWait`, 0x10 from
+`flipIndependent`, 0x40 from `flipImmediateOnHSync`. So no other device
+cap or guestinfo key can supply 0x2.
+
+**Patch 0017** (`patches/vmvga/0017-hp-command-queue.patch`): with
+`VMVGA_HP_QUEUE=1` vmvga advertises `SVGA_CAP_HP_CMD_QUEUE` and implements
+command-buffer context 1 (`SVGA_CB_CONTEXT_1`, `SVGA_CB_CONTEXT_MAX` = 2): a
+second queue with its own 32-buffer limit, serviced ahead of context 0
+(prepended buffers first within each context), accepted by the device
+context's `START_STOP_CONTEXT` and `PREEMPT`. Without the variable nothing
+changes (context 1 is rejected as before).
+
+**Use:** `WIN11_WDDM2=1 scripts/win11-vm.sh start` (0012–0014 as for
+`WIN11_D3D11=1`, plus `VMVGA_HP_QUEUE=1` and guestinfo
+`svga.wddm.enableHPQueue=TRUE`, without the WDDM 1.3 switch).
+
+**Results** (2026-12-02, same VM, host busy with other jobs, load ~8):
+
+| Test | WDDM 2.0 (`WIN11_WDDM2=1`) | WDDM 1.3 (`WIN11_D3D11=1`, same build) |
+|---|---|---|
+| Device | OK, dxdiag *WDDM 2.0, DDI 11.3*, FL 11_0…9_1 | OK, WDDM 1.3, DDI 11.2 |
+| `d3d11test` 64-bit | FL 11_0, correct readback, 2398 frames / 20 s | FL 11_0, correct readback, 2164 frames / 20 s |
+| `d3d9test` 32/64 | correct readback | correct readback |
+| Heaven D3D11 medium | 35.0 / 34.1 fps (two boots), ran to the end, no errors (frames not inspected) | 37.5 fps, correct (screenshot) |
+| Heaven D3D9 medium | 40.6 fps, correct (screenshot: sky present) | – |
+
+Default settings with the 0017 build (no preset): unchanged, WDDM 1.1 / DDI
+9Ex / FL 9_3, d3d9test 32/64 correct.
+
+WDDM 2.0 is ~7–10% slower in Heaven D3D11 here (34–35 vs 37.5 fps; noisy
+host, one run per boot, all below the idle-host 42.5), so WDDM 1.3 stays the
+recommended D3D11 mode; WDDM 2.0 matters for software that requires it.
+GPU scheduling stays off (dxdiag *DriverSupportState: AlwaysOff*); DX12 has
+no UMD (D3D12 isn't offered by the 9.17 driver in any mode). WDDM 2.0
+mode is opt-in and experimental like the rest of the D3D11 path.
 
 ## The shim on Windows 10/11 (works, 2026-11-30)
 
