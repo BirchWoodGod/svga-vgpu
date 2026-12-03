@@ -367,8 +367,8 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
 28. **Packed signature registers:** HLSL packs variables into one register (a scalar in .x and a
     vector in .yzw); the DDI lists them as separate unnamed entries, vmvga names generic entries by
     order and links VS outputs to PS inputs by those names, so a PS input spanning two packed VS
-    outputs read zeros. The UMD now merges generic entries per register (one mask). Suspected cause
-    of the black map (multiply passes: src DEST_COLOR, dst ZERO, output 0); verify.
+    outputs read zeros. The UMD now merges generic entries per register (one mask). This did *not*
+    fix the black map (see 32).
 29. **Blend factors:** D3D10_DDI_BLEND and SVGA3dBlendOp agree only up to SRC_ALPHA_SAT (11);
     D3D's BLEND_FACTOR (14) is SVGA's 12 and the dual-source factors shift likewise. Mapped now.
 30. **Performance:** the ~1 s frames were VidMm paging a 64 MB dynamic vertex buffer out of and into
@@ -383,6 +383,16 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     `dbg-bisect` (draw only the first K indexed draws, K+25 every 3 s), `dbg-nomul` / `dbg-nomul2`
     (skip draws whose blend reads the destination / pure DEST_COLOR multiplies). `dbg-nomul` made
     the Pillar of Autumn appear (textured, unlit by the multiply passes).
+
+32. **Black a10 map, narrowed (open):** the scene renders (with `dbg-nomul` the Pillar of Autumn
+    shows, textured). Skipping only the pure multiply passes (src DEST_COLOR, dst ZERO) leaves the
+    ship lit but untextured; skipping only the fog-style multiply (write mask RGB, ps reads cb and
+    vertex colour) is not enough. So the multiply pass with write mask RGBA, whose pixel shader
+    (dumped with `dbg-dumpsh`, disassembled with `work/vgpu-driver/tools/sm4/sm4dis.py`) samples four
+    textures with projective texcoords (`div v.xy, v.w`, `sample_b` with a cb bias) and multiplies them,
+    outputs zero. Next: check which of its four textures reads black (the per-draw DEFAULT-usage
+    BC3 1024x256 textures filled by UpdateSubresourceUP are the first suspects), e.g. by binding a
+    known white SRV per slot.
 
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler

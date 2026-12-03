@@ -1293,6 +1293,30 @@ static void create_shader(SVU_DEVICE *d, const UINT *code, D3D10DDI_HSHADER hSha
         e->minPrecision = 0;
     }
     svu_log("CreateShader id %u type %u %u bytes, signatures %u in %u out\n", s->Id, type, bytes, nin, nout);
+    {
+        /* dbg-dumpsh: C:\svgadrv\logs\sh-<id>.bin = type, nin, nout, entries (4 dwords each), code */
+        static int dump = -1;
+        if (dump < 0)
+            dump = dbg_flag("dumpsh");
+        if (dump > 0) {
+            char path[64];
+            HANDLE f;
+            DWORD w;
+            wsprintfA(path, "C:\\svgadrv\\logs\\sh-%u.bin", s->Id);
+            f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                UINT hdr[3] = { type, nin, nout }, k;
+                WriteFile(f, hdr, sizeof(hdr), &w, NULL);
+                for (k = 0; k < nin + nout; k++) {
+                    const D3D10DDIARG_SIGNATURE_ENTRY *x = k < nin ? &ins[k] : &outs[k - nin];
+                    UINT ent[4] = { (UINT)x->SystemValue, x->Register, x->Mask, 0 };
+                    WriteFile(f, ent, sizeof(ent), &w, NULL);
+                }
+                WriteFile(f, code, bytes, &w, NULL);
+                CloseHandle(f);
+            }
+        }
+    }
 }
 
 static void APIENTRY create_vs(D3D10DDI_HDEVICE hDev, const UINT *code, D3D10DDI_HSHADER hShader,
@@ -1416,7 +1440,7 @@ static void APIENTRY create_blend_state(D3D10DDI_HDEVICE hDev, const D3D10_1_DDI
             g_blend_mul[*id] = (UCHAR)(rt0->BlendEnable &&
                                ((rt0->SrcBlend >= 7 && rt0->SrcBlend <= 10) ||
                                 (rt0->DestBlend >= 3 && rt0->DestBlend <= 10 && rt0->DestBlend != 5 &&
-                                 rt0->DestBlend != 6)) ? (rt0->SrcBlend == 9 && rt0->DestBlend == 1 ? 2 : 1) : 0);
+                                 rt0->DestBlend != 6)) ? (rt0->SrcBlend == 9 && rt0->DestBlend == 1 ? (rt0->RenderTargetWriteMask == 0x7 ? 3 : 2) : 1) : 0);
     }
     svu_log("blend state %u: enable %u src %u dst %u op %u srcA %u dstA %u opA %u mask 0x%x a2c %u\n", *id,
             a->RenderTarget[0].BlendEnable, a->RenderTarget[0].SrcBlend, a->RenderTarget[0].DestBlend,
@@ -1807,8 +1831,8 @@ static void APIENTRY draw_indexed(D3D10DDI_HDEVICE hDev, UINT count, UINT start,
     if (g_bisect > 0 && g_frame_draws++ >= g_bisect_k)
         return;
     if (g_nomul < 0)
-        g_nomul = dbg_flag("nomul") ? 1 : dbg_flag("nomul2") ? 2 : 0;
-    if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && g_blend_mul[g_cur_blend] >= (g_nomul == 2 ? 2 : 1))
+        g_nomul = dbg_flag("nomul") ? 1 : dbg_flag("nomul2") ? 2 : dbg_flag("nomul3") ? 3 : 0;
+    if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && (g_nomul == 3 ? g_blend_mul[g_cur_blend] == 3 : g_blend_mul[g_cur_blend] >= (g_nomul == 2 ? 2 : 1)))
         return;
     c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED, sizeof(*c));
     c->indexCount = count;
