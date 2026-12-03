@@ -11,6 +11,11 @@ typedef LONG NTSTATUS;
 #include <stdarg.h>
 #include "svk_proto.h"
 
+/* id spaces (one per SVGA cotable we use) */
+enum { SVU_ID_RTV, SVU_ID_DSV, SVU_ID_SRV, SVU_ID_ELEMENT, SVU_ID_BLEND, SVU_ID_DEPTH,
+       SVU_ID_RAST, SVU_ID_SAMPLER, SVU_ID_SHADER, SVU_ID_QUERY, SVU_ID_TYPES };
+#define SVU_ID_MAX 2048
+
 /* every driver-private object (resource, view, state, shader...) gets this much */
 #define SVU_OBJECT_SIZE 256
 
@@ -35,7 +40,9 @@ typedef struct _SVU_DEVICE {
     UINT AllocSize, AllocUsed;
     D3DDDI_PATCHLOCATIONLIST *PatchList;
     UINT PatchSize, PatchUsed;
-    UINT NextViewId, NextShaderId;
+    UINT NextViewId, NextShaderId;      /* unused (ids come from Ids[]) */
+    /* object ids per DX cotable (svu_id_alloc in dx.c): one bit per id */
+    UINT32 Ids[SVU_ID_TYPES][SVU_ID_MAX / 32];
 } SVU_DEVICE;
 
 void svu_log(const char *fmt, ...);
