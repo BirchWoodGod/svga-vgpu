@@ -115,6 +115,11 @@ present, copy, map) into logging stubs, so nothing is drawn yet. KMD: command bu
 tables and a DX context self-test work against vmvga. The DDI call sequence of the triangle is
 in "Bring-up findings" below; implementing those calls is the next step.
 
+**First D3D11 triangle: DONE (2026-12-03).** d3d11test on Windows 7 SP1 (+ updates, KB2670838)
+draws and presents a correct triangle at feature level 11_0 through our KMD + UMD; readback via
+staging Map is exact (centre 00ff00, corner 0000ff).
+![d3d11test on our own driver](own-driver-d3d11-triangle.jpg)
+
 **M2 – KMD 3D plumbing.** What the VGPU10 (DX) command set needs on vmvga: real fences
 (`SVGA_CMD_FENCE` + IRQ), command buffers (`SVGA_REG_COMMAND_LOW/HIGH`), guest-backed objects
 (MOBs, `SVGA_CAP_GBOBJECTS`), allocations backed by guest memory, DX context ids, an
@@ -291,6 +296,17 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
 13. Method for all of these: log the caller chain as module+offset (kernel and user mode), look
     the offsets up in Microsoft's public symbols, and break on return values with QEMU's gdbstub
     (`work/vgpu-driver/vm/debug-start.sh`; symbols and binaries stay in the git-ignored cache).
+
+14. **Implicit contexts:** a driver that isn't `MultiEngineAware` gets one implicit context per
+    device: no `DxgkDdiCreateContext`, and `DxgkDdiRender` receives the *device* handle. Our DX
+    context is created per device on its first Render.
+15. **Sample mask:** a new DX context's state has sample mask 0, which masks every pixel of a draw
+    (clears still work). The UMD must pass the sample mask from `SetBlendState`.
+16. **Shader signatures:** append vmvga's signature block (header + entries built from the DDI's
+    stage I/O signatures; SVGA semantic names equal `D3D10_SB_NAME`) after the token stream.
+17. **Present:** vmvga reads a render target back only through a copy: the UMD copies the back
+    buffer into a hidden plain surface, reads that back and asks the kernel to present it (the
+    KMD's present blt swaps R/B between RGBA back buffers and the BGRA primary).
 
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler

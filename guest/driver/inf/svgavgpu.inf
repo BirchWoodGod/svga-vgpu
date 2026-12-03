@@ -10,7 +10,7 @@ Signature   = "$Windows NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Provider%
-DriverVer   = 12/03/2026,0.3.0.6
+DriverVer   = 12/03/2026,0.3.0.7
 CatalogFile = svgavgpu.cat
 
 [DestinationDirs]
