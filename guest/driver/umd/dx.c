@@ -41,7 +41,40 @@ static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
 typedef struct _SVU_VIEW {
     UINT Id;                     /* cotable id: keep first (input layouts and states read it) */
     SVU_RESOURCE *Res;
+    /* RTV/SRV/DSV: kept on the device's list with their define command, so
+       DXGI's RotateResourceIdentities can point them at the rotated surfaces */
+    struct _SVU_VIEW *Next, *Prev;
+    UINT DefCmd, DestroyCmd, DefSize;
+    BOOL Write;
+    UINT32 Def[16];
 } SVU_VIEW;
+
+/* remember a view's define command (its sid field, at offset 4, is re-patched on rotation) */
+static void view_track(SVU_DEVICE *d, SVU_VIEW *v, UINT defCmd, UINT destroyCmd, const void *def, UINT size,
+                       BOOL write)
+{
+    v->DefCmd = defCmd;
+    v->DestroyCmd = destroyCmd;
+    v->DefSize = size <= sizeof(v->Def) ? size : sizeof(v->Def);
+    v->Write = write;
+    CopyMemory(v->Def, def, v->DefSize);
+    v->Prev = NULL;
+    v->Next = d->Views;
+    if (v->Next)
+        v->Next->Prev = v;
+    d->Views = v;
+}
+
+static void view_untrack(SVU_DEVICE *d, SVU_VIEW *v)
+{
+    if (v->Prev)
+        v->Prev->Next = v->Next;
+    else if (d->Views == v)
+        d->Views = v->Next;
+    if (v->Next)
+        v->Next->Prev = v->Prev;
+    v->Next = v->Prev = NULL;
+}
 
 typedef struct _SVU_SHADER {
     UINT Id;
@@ -456,6 +489,11 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
          */
         r->Info.Flags |= SVK_ALLOC_F_SHARED | SVK_ALLOC_F_NOCPU;
     }
+    if (a->pPrimaryDesc)
+        SVU_LOG_FEW(12, "CreateResource primary: source %u flags 0x%x mode %ux%u fmt %u misc 0x%x bind 0x%x\n",
+                    a->pPrimaryDesc->VidPnSourceId, a->pPrimaryDesc->Flags, a->pPrimaryDesc->ModeDesc.Width,
+                    a->pPrimaryDesc->ModeDesc.Height, a->pPrimaryDesc->ModeDesc.Format, a->MiscFlags,
+                    a->BindFlags);
     hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
     {
         static LONG n;
@@ -577,12 +615,17 @@ static void APIENTRY resource_map(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes
     hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
     if (FAILED(hr) && lk.Flags.IgnoreSync) {
         /* VidMm refuses IgnoreSync for our VRAM segment: wait the old way */
-        lk.Flags.IgnoreSync = 0;
+        SVU_LOG_FEW(8, "Map type %u: IgnoreSync lock -> 0x%x, retrying\n", type, hr);
+        /* a failed LockCb can leave output fields set: start from a clean struct */
+        ZeroMemory(&lk, sizeof(lk));
+        lk.hAllocation = r->hAlloc;
         svu_flush_why(3, d);
         hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
     }
     if (FAILED(hr)) {
-        svu_log("Map type %u sub %u -> 0x%x\n", type, sub, hr);
+        svu_log("Map type %u sub %u -> 0x%x (res %p dim %u bind 0x%x usage %u size %u mapped %u hAlloc 0x%x)\n",
+                type, sub, hr, r, r->Dimension, r->BindFlags, r->Usage, r->Info.Size, r->Mapped,
+                (UINT)r->hAlloc);
         d->UM->pfnSetErrorCb(d->hRTCoreLayer, hr);
         return;
     }
@@ -640,7 +683,8 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
         else
             svu_flush_why(4, d);                   /* queued draws still read the old contents */
         if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk))) {
-            lk.Flags.IgnoreSync = 0;
+            ZeroMemory(&lk, sizeof(lk));
+            lk.hAllocation = r->hAlloc;
             svu_flush_why(4, d);
             if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
                 return;
@@ -891,6 +935,8 @@ static void APIENTRY create_rtv(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_CREATER
         c->desc.tex.firstArraySlice = a->Tex2D.FirstArraySlice;
         c->desc.tex.arraySize = a->Tex2D.ArraySize ? a->Tex2D.ArraySize : 1;
     }
+    view_track(d, v, SVGA_3D_CMD_DX_DEFINE_RENDERTARGET_VIEW, SVGA_3D_CMD_DX_DESTROY_RENDERTARGET_VIEW, c,
+               sizeof(*c), TRUE);
 }
 
 static void APIENTRY destroy_rtv(D3D10DDI_HDEVICE hDev, D3D10DDI_HRENDERTARGETVIEW hView)
@@ -899,6 +945,7 @@ static void APIENTRY destroy_rtv(D3D10DDI_HDEVICE hDev, D3D10DDI_HRENDERTARGETVI
     SVGA3dCmdDXDestroyRenderTargetView *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DESTROY_RENDERTARGET_VIEW, sizeof(*c));
     c->renderTargetViewId = v->Id;
     id_free(DEV(hDev), SVU_ID_RTV, v->Id);
+    view_untrack(DEV(hDev), v);
 }
 
 static void APIENTRY create_srv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATESHADERRESOURCEVIEW *a,
@@ -944,6 +991,8 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATES
         c->desc.tex.arraySize = a->Tex2D.ArraySize;
         break;
     }
+    view_track(d, v, SVGA_3D_CMD_DX_DEFINE_SHADERRESOURCE_VIEW, SVGA_3D_CMD_DX_DESTROY_SHADERRESOURCE_VIEW, c,
+               sizeof(*c), FALSE);
 }
 
 static void APIENTRY destroy_srv(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADERRESOURCEVIEW hView)
@@ -952,6 +1001,7 @@ static void APIENTRY destroy_srv(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADERRESOURCE
     SVGA3dCmdDXDestroyShaderResourceView *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DESTROY_SHADERRESOURCE_VIEW, sizeof(*c));
     c->shaderResourceViewId = v->Id;
     id_free(DEV(hDev), SVU_ID_SRV, v->Id);
+    view_untrack(DEV(hDev), v);
 }
 
 static void APIENTRY gen_mips(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADERRESOURCEVIEW hView)
@@ -981,6 +1031,8 @@ static void APIENTRY create_dsv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATED
     c->firstArraySlice = a->Tex2D.FirstArraySlice;
     c->arraySize = a->Tex2D.ArraySize ? a->Tex2D.ArraySize : 1;
     c->flags = (SVGA3DCreateDSViewFlags)a->Flags;
+    view_track(d, v, SVGA_3D_CMD_DX_DEFINE_DEPTHSTENCIL_VIEW, SVGA_3D_CMD_DX_DESTROY_DEPTHSTENCIL_VIEW, c,
+               sizeof(*c), TRUE);
 }
 
 static void APIENTRY destroy_dsv(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILVIEW hView)
@@ -989,6 +1041,7 @@ static void APIENTRY destroy_dsv(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILVI
     SVGA3dCmdDXDestroyDepthStencilView *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DESTROY_DEPTHSTENCIL_VIEW, sizeof(*c));
     c->depthStencilViewId = v->Id;
     id_free(DEV(hDev), SVU_ID_DSV, v->Id);
+    view_untrack(DEV(hDev), v);
 }
 
 static void APIENTRY clear_dsv(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILVIEW hView, UINT flags,
@@ -1627,6 +1680,28 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
      * buffer into its shadow, read that into the shadow's allocation, and let
      * the kernel's present blt copy it to the screen.
      */
+    if (p->Flags.Flip && src) {
+        /*
+         * Flip (Windows 11's DWM): the back buffer itself becomes the scan-out
+         * surface. Read the GPU copy back into its own allocation (its MOB
+         * lives in VRAM); the kernel then points the screen object at it in
+         * DxgkDdiSetVidPnSourceAddress.
+         */
+        SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
+        ref_sid(d, &rb->sid, src, TRUE);
+        svu_flush_why(8, d);
+        ZeroMemory(&cb, sizeof(cb));
+        cb.hSrcAllocation = src->hAlloc;
+        cb.pDXGIContext = p->pDXGIContext;
+        cb.hContext = d->hContext;
+        hr = d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb);
+        SVU_LOG_FEW(12, "flip present: src alloc 0x%x primary %u interval %u -> 0x%x\n", src->hAlloc,
+                    src->Info.Type, p->FlipInterval, hr);
+        if (FAILED(hr))
+            SVU_LOG_FEW(20, "PresentCb (flip) 0x%x: src %ux%u type %u flags 0x%x\n", hr, src->Info.Width,
+                        src->Info.Height, src->Info.Type, src->Info.Flags);
+        return hr;
+    }
     if (src && (src->hShadow || make_shadow(d, src))) {
         SVU_RESOURCE sh;
         SVGA3dCmdDXPredCopy *c;
@@ -1647,8 +1722,52 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
     cb.hContext = d->hContext;
     hr = d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb);
     if (FAILED(hr))
-        svu_log("PresentCb 0x%x\n", hr);
+        SVU_LOG_FEW(20, "PresentCb 0x%x: flags 0x%x interval %u src %p (%ux%u type %u flags 0x%x shadow 0x%x) "
+                    "dst %p (type %u alloc 0x%x)\n", hr, p->Flags.Value, p->FlipInterval, src,
+                    src ? src->Info.Width : 0, src ? src->Info.Height : 0, src ? src->Info.Type : 0,
+                    src ? src->Info.Flags : 0, src ? src->hShadow : 0, dst, dst ? dst->Info.Type : 0,
+                    dst ? dst->hAlloc : 0);
     return hr;
+}
+
+/*
+ * Flip-model swap chains (Windows 11's DWM): after each flip the runtime
+ * rotates which allocation each buffer handle stands for (0 <= 1, 1 <= 2, ...).
+ * The driver data moves with the allocation, the runtime handle stays, and
+ * every view of a rotated resource is redefined against its new surface.
+ */
+static HRESULT APIENTRY dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *p)
+{
+    SVU_DEVICE *d = (SVU_DEVICE *)p->hDevice;
+    SVU_RESOURCE first, *r, *next;
+    SVU_VIEW *v;
+    UINT i, j;
+    if (p->Resources < 2)
+        return S_OK;
+    SVU_LOG_FEW(4, "RotateResourceIdentities %u resources\n", p->Resources);
+    first = *(SVU_RESOURCE *)p->pResources[0];
+    for (i = 0; i < p->Resources; i++) {
+        D3D10DDI_HRTRESOURCE hRT;
+        r = (SVU_RESOURCE *)p->pResources[i];
+        next = i + 1 < p->Resources ? (SVU_RESOURCE *)p->pResources[i + 1] : &first;
+        hRT = r->hRT;
+        *r = *next;
+        r->hRT = hRT;
+    }
+    for (v = d->Views; v; v = v->Next) {
+        for (j = 0; j < p->Resources; j++)
+            if (v->Res == (SVU_RESOURCE *)p->pResources[j])
+                break;
+        if (j == p->Resources || v->DefSize < 8)
+            continue;
+        *(UINT32 *)cmd(d, v->DestroyCmd, sizeof(UINT32)) = v->Id;
+        {
+            UINT32 *c = cmd(d, v->DefCmd, v->DefSize);
+            CopyMemory(c, v->Def, v->DefSize);
+            ref_sid(d, &c[1], v->Res, v->Write);
+        }
+    }
+    return S_OK;
 }
 
 /* DXGI Blt (windowed present into a differently sized buffer, format changes): a plain region copy */
@@ -1823,6 +1942,7 @@ void svu_dxgi_funcs(SVU_DEVICE *d, DXGI1_1_DDI_BASE_FUNCTIONS *f)
     (void)d;
     f->pfnPresent = dxgi_present;
     f->pfnBlt = dxgi_blt;
+    f->pfnRotateResourceIdentities = dxgi_rotate;
     f->pfnGetGammaCaps = dxgi_get_gamma_caps;
     f->pfnSetDisplayMode = (void *)dxgi_ok;
     f->pfnSetResourcePriority = (void *)dxgi_ok;

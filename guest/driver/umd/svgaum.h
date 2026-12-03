@@ -50,13 +50,18 @@ typedef struct _SVU_DEVICE {
     BOOL CbRingFailed;
     BOOL CbAdvance;              /* a submission happened: start a fresh chunk */
     void *BoundCb[3][16];        /* SVU_RESOURCE bound per VS/PS/GS slot */
+    void *Views;                 /* live SVU_VIEWs (dx.c): redefined when resources rotate */
 } SVU_DEVICE;
 
 void svu_log(const char *fmt, ...);
+/* log only the first n times this line runs */
+#define SVU_LOG_FEW(n, ...) do { static LONG c_; if (InterlockedIncrement(&c_) <= (n)) svu_log(__VA_ARGS__); } while (0)
 void svu_backtrace(const char *what);
 int svu_is_size_slot(size_t slot);
 void svu_device_funcs(SVU_DEVICE *dev, D3D11DDI_DEVICEFUNCS *f);
 HRESULT svu_device_init(SVU_DEVICE *dev);
 void svu_flush(SVU_DEVICE *dev);
 void svu_device_fini(SVU_DEVICE *dev);
+void svu_d3d10_1_funcs(const D3D11DDI_DEVICEFUNCS *t, D3D10_1DDI_DEVICEFUNCS *f);
+void svu_d3d10_0_funcs(const D3D11DDI_DEVICEFUNCS *t, D3D10DDI_DEVICEFUNCS *f);
 void svu_dxgi_funcs(SVU_DEVICE *dev, DXGI1_1_DDI_BASE_FUNCTIONS *f);

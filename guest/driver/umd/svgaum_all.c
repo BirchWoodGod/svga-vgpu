@@ -6,4 +6,5 @@
 #include "umd.c"
 #include "funcs.c"
 #include "dx.c"
+#include "d3d10.c"
 #include "crt.c"

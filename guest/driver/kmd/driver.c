@@ -178,6 +178,7 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
     svk_log_backtrace("StopDevice");
     if (a->VsyncInit) {
         InterlockedExchange(&a->VsyncOn, 0);
+        InterlockedExchange(&a->VsyncTimerOn, 0);
         KeCancelTimer(&a->VsyncTimer);
         KeFlushQueuedDpcs();
     }
@@ -357,7 +358,19 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
-    if (!a->VsyncOn || !a->Started)
+    if (!a->Started)
+        return;
+    /*
+     * vmvga shows VRAM only on an explicit blit. On Windows 11 the desktop
+     * reaches the scanned-out VRAM without a present blt we could hook (DWM's
+     * surfaces are read back into it), so at most 30 times a second re-blit the
+     * whole screen when GPU work ran since the last refresh, and always while
+     * the scan-out is a flipped D3D surface.
+     */
+    if (a->ScreenDefined && (++a->VsyncTicks & 1) == 0 &&
+        (a->ScanoutIsD3D || InterlockedExchange(&a->ScreenDirty, 0)))
+        svk_update_rect(a, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
+    if (!a->VsyncOn)
         return;
     RtlZeroMemory(&c, sizeof(c));
     c.Adapter = a;
@@ -375,12 +388,16 @@ static void svk_vsync_enable(SVK_ADAPTER *a, BOOLEAN on)
         KeInitializeDpc(&a->VsyncDpc, svk_vsync_dpc, a);
         a->VsyncInit = TRUE;
     }
-    if (on && InterlockedExchange(&a->VsyncOn, 1) == 0) {
+    /*
+     * The timer keeps running once started (it also refreshes a flipped D3D
+     * scan-out, which must not stop when dxgkrnl turns vsync interrupts off);
+     * VsyncOn only gates the CRTC_VSYNC notifications.
+     */
+    InterlockedExchange(&a->VsyncOn, on ? 1 : 0);
+    if (on && InterlockedExchange(&a->VsyncTimerOn, 1) == 0) {
         LARGE_INTEGER due;
         due.QuadPart = -166667;                     /* 16.7 ms, relative */
         KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
-    } else if (!on && InterlockedExchange(&a->VsyncOn, 0) == 1) {
-        KeCancelTimer(&a->VsyncTimer);
     }
 }
 
@@ -434,6 +451,9 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
         caps->PresentationCaps.Value = 0;
         caps->PresentationCaps.NoScreenToScreenBlt = 1;
         caps->PresentationCaps.NoOverlapScreenBlt = 1;
+        /* Without this bit dxgkrnl reports a WDDM 1.1 driver as WDDM 1.0 (KMT
+           driver version 1000) and Windows 11's DWM limits it to FL 9_3. */
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = 1;
         caps->MaxQueuedFlipOnVSync = 0;
         caps->FlipCaps.Value = 0;
         caps->SchedulingCaps.Value = 0;
@@ -820,8 +840,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      */
     d.DxgkDdiSetDisplayPrivateDriverFormat = SvkSetDisplayPrivateDriverFormat;
 
-    /* Win7 entries: kernel-mode GDI render (unused: no
-       SupportKernelModeCommandBuffer cap) and the CCD capability query. */
+    /* Win7 entries: kernel-mode GDI render (SupportKernelModeCommandBuffer)
+       and the CCD capability query. */
     d.DxgkDdiRenderKm = SvkRender;
     d.DxgkDdiQueryVidPnHWCapability = SvkQueryVidPnHWCapability;
 
