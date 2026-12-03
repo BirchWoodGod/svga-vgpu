@@ -41,7 +41,7 @@ cflags=(
     -Wno-ignored-attributes -Wno-microsoft-enum-forward-reference
     -D_AMD64_ -DAMD64 -D_WIN64 -D_KERNEL_MODE
     -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
-    -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1
+    -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1 ${KMD_DEFS:-}
     /I"$here/include/svga" -imsvc "$ci/km/crt" -imsvc "$ci/km" -imsvc "$ci/wshared" -imsvc "$ci/sshared"
 )
 objs=()
@@ -56,6 +56,37 @@ lld-link /nologo /driver /subsystem:native,6.01 /entry:GsDriverEntry /nodefaultl
     /out:"$OUT/svgavgpu.sys" "${objs[@]}" \
     "$lib/BufferOverflowK.lib" "$lib/ntoskrnl.lib" "$lib/hal.lib" "$lib/displib.lib" \
     "$lib/ntstrsafe.lib" "$lib/aux_klib.lib"
+
+# ---- user-mode driver (svgaum.dll, x64) ----
+sdkx64=$base/microsoft.windows.sdk.cpp.x64/c
+uci=$base/ci-um
+if [ ! -d "$uci" ] || [ "$here/ci-headers.py" -nt "$uci" ]; then
+    python3 -I "$here/ci-headers.py" "$uci" wum="$inc/um" wshared="$inc/shared" \
+        sum="$sinc/um" sshared="$sinc/shared" ucrt="$sinc/ucrt" --scan "$here/umd"
+    touch "$uci"
+fi
+ucflags=(
+    /nologo /c /GS- /Gy /Zl /O2 /W4 /WX /Z7 /MT
+    -Wno-microsoft-anon-tag -Wno-unused-command-line-argument -Wno-pragma-pack
+    -Wno-ignored-pragma-intrinsic -Wno-unknown-pragmas -Wno-nonportable-include-path
+    -Wno-ignored-attributes -Wno-microsoft-enum-forward-reference -Wno-deprecated-declarations
+    -Wno-cast-function-type-mismatch -Wno-cast-function-type
+    -D_AMD64_ -DAMD64 -D_WIN64 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
+    -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
+    -DD3D10DDI_MINOR_HEADER_VERSION=2 -DD3D11DDI_MINOR_HEADER_VERSION=2
+    -imsvc "$uci/wum" -imsvc "$uci/wshared" -imsvc "$uci/sum" -imsvc "$uci/sshared" -imsvc "$ci/km/crt"
+)
+uobjs=()
+for src in "$here"/umd/svgaum_all.c; do
+    o=$OUT/obj/um-$(basename "${src%.c}").obj
+    clang-cl "${ucflags[@]}" /Fo"$o" "$src"
+    uobjs+=("$o")
+done
+umlib=$sdkx64/um/x64
+lld-link /nologo /dll /entry:DllMain /nodefaultlib /machine:x64 /subsystem:windows,6.01 \
+    /release /opt:ref /opt:icf /debug /pdb:"$OUT/svgaum.pdb" /out:"$OUT/svgaum.dll" \
+    "${uobjs[@]}" "$umlib/kernel32.Lib" "$umlib/User32.Lib"
+echo "built $OUT/svgaum.dll"
 
 cp "$here/inf/svgavgpu.inf" "$OUT/"
 echo "built $OUT/svgavgpu.sys"

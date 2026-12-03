@@ -33,6 +33,7 @@ extern BOOLEAN g_svk_debugcon;
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
 void svk_log_backtrace(const char *what);
+void svk_log_acpi_children(PDEVICE_OBJECT pdo, ULONG flags);
 /* Log only the first n times a site is reached (bring-up tracing). */
 #define SVK_LOG_FIRST(n, ...) do { static LONG c_; if (InterlockedIncrement(&c_) <= (n)) svk_log(__VA_ARGS__); } while (0)
 
@@ -209,6 +210,14 @@ typedef struct _SVK_ADAPTER {
     SVK_DMABUF *DmaBufs;         /* SVK_MAX_DMABUFS entries */
     ULONG NumDmaBufs;
     ULONG VsyncCount;
+
+    /* 3D object model (gb.c) */
+    BOOLEAN GbReady;
+    FAST_MUTEX CbMutex;
+    PVOID CbVa;                  /* one command buffer (header + commands) */
+    PHYSICAL_ADDRESS CbPa;
+    ULONGLONG CbSeq;
+    PVOID OTable[8];             /* object tables by SVGAOTableType */
 } SVK_ADAPTER;
 
 typedef struct _SVK_DEVICE {
@@ -238,6 +247,15 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
 void svk_screen_blank(SVK_ADAPTER *a, BOOLEAN blank);
 void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h);
 void svk_vga_mode(SVK_ADAPTER *a);
+
+/* ------------------------------------------------------------------ */
+/* gb.c                                                                */
+/* ------------------------------------------------------------------ */
+PVOID svk_alloc_contig(SIZE_T size, PHYSICAL_ADDRESS *pa);
+void svk_free_contig(PVOID va);
+NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid, ULONG *errOffset);
+NTSTATUS svk_gb_init(SVK_ADAPTER *a);
+void svk_gb_shutdown(SVK_ADAPTER *a);
 
 /* ------------------------------------------------------------------ */
 /* vidpn.c                                                             */

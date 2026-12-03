@@ -6,6 +6,7 @@
  * dispmprt.h DDIs). SPDX-License-Identifier: MIT
  */
 #include "svgakmd.h"
+#include <acpiioct.h>
 #include <stdarg.h>
 #include <ntstrsafe.h>
 
@@ -148,10 +149,21 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
         return STATUS_NO_MEMORY;
 
     svk_build_mode_list(a);
+    svk_gb_init(a);            /* 3D/DX object model; failure leaves 2D working */
     a->SourceVisible = TRUE;
     a->Started = TRUE;
     *NumberOfVideoPresentSources = 1;
     *NumberOfChildren = 1;
+#ifdef SVK_GDB_PAUSE
+    {
+        /* debug build: show the callers' addresses, then wait for gdb */
+        LARGE_INTEGER t;
+        svk_log_backtrace("StartDevice");
+        SVK_LOG("pausing %u s for the debugger\n", SVK_GDB_PAUSE);
+        t.QuadPart = -10000000LL * SVK_GDB_PAUSE;
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+#endif
     SVK_LOG("StartDevice ok: %u modes\n", a->NumModes);
     return STATUS_SUCCESS;
 }
@@ -160,7 +172,9 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
 {
     SVK_ADAPTER *a = MiniportDeviceContext;
     SVK_LOG("StopDevice\n");
+    svk_log_backtrace("StopDevice");
     svk_hw_shutdown(a);
+    svk_gb_shutdown(a);
     if (a->DmaBufs) {
         ExFreePoolWithTag(a->DmaBufs, SVK_POOL_TAG);
         a->DmaBufs = NULL;
@@ -350,6 +364,7 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
 {
     SVK_ADAPTER *a = hAdapter;
 
+    SVK_LOG("QueryAdapterInfo type %d in %u out %u\n", (int)pArg->Type, pArg->InputDataSize, pArg->OutputDataSize);
     switch (pArg->Type) {
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS *caps = pArg->pOutputData;
@@ -406,6 +421,7 @@ static NTSTATUS APIENTRY SvkQueryChildRelations(const PVOID MiniportDeviceContex
                                                 ULONG ChildRelationsSize)
 {
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    SVK_LOG("QueryChildRelations size %u\n", ChildRelationsSize);
     /* The array has NumberOfChildren + 1 entries, the last one zeroed. */
     if (ChildRelationsSize < 2 * sizeof(DXGK_CHILD_DESCRIPTOR))
         return STATUS_BUFFER_TOO_SMALL;
@@ -414,7 +430,7 @@ static NTSTATUS APIENTRY SvkQueryChildRelations(const PVOID MiniportDeviceContex
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_OTHER;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
-    ChildRelations[0].AcpiUid = 0;
+    ChildRelations[0].AcpiUid = 0x100;   /* = _ADR of the output in vmvga's ACPI node (patch 0018) */
     ChildRelations[0].ChildUid = 0;
     return STATUS_SUCCESS;
 }
@@ -425,6 +441,7 @@ static NTSTATUS APIENTRY SvkQueryChildStatus(const PVOID MiniportDeviceContext,
 {
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
     UNREFERENCED_PARAMETER(NonDestructiveOnly);
+    SVK_LOG("QueryChildStatus uid %u type %d\n", ChildStatus->ChildUid, (int)ChildStatus->Type);
     switch (ChildStatus->Type) {
     case StatusConnection:
         ChildStatus->HotPlug.Connected = TRUE;
@@ -443,7 +460,8 @@ static NTSTATUS APIENTRY SvkQueryDeviceDescriptor(const PVOID MiniportDeviceCont
 {
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
     UNREFERENCED_PARAMETER(ChildUid);
-    UNREFERENCED_PARAMETER(DeviceDescriptor);
+    SVK_LOG("QueryDeviceDescriptor uid %u offset %u length %u\n", ChildUid,
+            DeviceDescriptor->DescriptorOffset, DeviceDescriptor->DescriptorLength);
     /* No EDID yet: Windows falls back to the modes from RecommendMonitorModes. */
     return STATUS_MONITOR_NO_DESCRIPTOR;
 }

@@ -2,26 +2,28 @@
 ; for the VMware SVGA II virtual device (PCI 15AD:0405) as emulated by
 ; QEMU's vmvga. Written for this project; see docs/own-driver.md.
 ;
-; Milestone 1: kernel-mode driver only (display, modes, GDI/desktop).
-; No user-mode D3D driver yet, so DWM/Aero and Direct3D are unavailable.
+; Kernel-mode driver (display, modes, GDI/desktop) and the D3D10/11 user-mode
+; driver svgaum.dll (in progress).
 
 [Version]
 Signature   = "$Windows NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %Provider%
-DriverVer   = 12/02/2026,0.1.0.11
+DriverVer   = 12/03/2026,0.2.2.3
 CatalogFile = svgavgpu.cat
 
 [DestinationDirs]
 DefaultDestDir      = 12
 SvgaVgpu.Miniport   = 12
+SvgaVgpu.UserMode   = 11
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
 svgavgpu.sys = 1
+svgaum.dll   = 1
 
 [Manufacturer]
 %Provider% = SvgaVgpu, NTamd64
@@ -31,7 +33,11 @@ svgavgpu.sys = 1
 
 [SvgaVgpu_Inst]
 FeatureScore = F8
-CopyFiles    = SvgaVgpu.Miniport
+CopyFiles    = SvgaVgpu.Miniport, SvgaVgpu.UserMode
+; also in the driver key: updated Windows 7 display kernels (dxgkrnl
+; 6.1.7601.24513) read UserModeDriverName from there, and fail the adapter
+; with STATUS_OBJECT_NAME_NOT_FOUND (Code 43) when it's missing
+AddReg       = SvgaVgpu_SoftwareDeviceSettings
 
 ; Display class: HKR in .SoftwareSettings is the adapter's video key
 ; (Control\Video\{VideoID}\0000), which dxgkrnl reads. An AddReg in the
@@ -43,13 +49,17 @@ AddReg       = SvgaVgpu_SoftwareDeviceSettings
 [SvgaVgpu.Miniport]
 svgavgpu.sys
 
+[SvgaVgpu.UserMode]
+svgaum.dll
+
 [SvgaVgpu_SoftwareDeviceSettings]
 HKR,, VideoDebugLevel,         %REG_DWORD%, 0
 HKR,, MinimumBitsPerPixel,     %REG_DWORD%, 32
-; Windows 7's dxgkrnl wants a user-mode driver name for a WDDM adapter. Ours
-; (milestone 2) doesn't exist yet: D3D fails to open the adapter, GDI works.
-HKR,, UserModeDriverName,      %REG_MULTI_SZ%, svgaum.dll
-HKR,, UserModeDriverNameWow,   %REG_MULTI_SZ%, svgaum32.dll
+; The D3D10/11 user-mode driver (x64). No 32-bit one yet: 32-bit D3D fails to
+; open the adapter, everything else works.
+; One entry per API generation (D3D9, D3D10, D3D10.1/11): the runtimes pick theirs by index.
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, svgaum.dll, svgaum.dll, svgaum.dll
+HKR,, UserModeDriverNameWow,   %REG_MULTI_SZ%, svgaum32.dll, svgaum32.dll, svgaum32.dll
 
 [SvgaVgpu_Inst.Services]
 AddService = svgavgpu, 0x00000002, SvgaVgpu_Service

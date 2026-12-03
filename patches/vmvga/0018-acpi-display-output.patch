@@ -1,0 +1,80 @@
+vmvga: describe the adapter in ACPI (_DOD + one display output child)
+
+With an up-to-date Windows 7 (dxgkrnl 6.1.7601.24513), our own WDDM driver
+failed to start (Code 43): dxgkrnl stopped the adapter right after
+DxgkDdiQueryChildRelations, in DpiFdoEnumChildDevices ->
+DpiAcpiGetChildNameList, which reads the adapter's ACPI child devices and
+returned STATUS_ACPI (0xC014000F) because vmvga's ACPI slot node has none.
+Real display controllers list their outputs with _DOD and describe each
+as a child device with an _ADR; this adds that (one output, _ADR 0x100,
+the same _S1D/_S2D/_S3D methods QEMU's own VGA devices have). The guest
+driver reports AcpiUid 0x100 for its monitor child to match.
+
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+index 2fda745..84f4ee1 100644
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -47,6 +47,7 @@
+ #pragma pack(pop)
+ #include "migration/vmstate.h"
+ #include "vga_int.h"
++#include "hw/acpi/acpi_aml_interface.h"
+ 
+ #define SVGA_CAP_ALPHA_BLEND 0x00002000
+ #define SVGA_CAP_GLYPH 0x00000400
+@@ -11953,6 +11954,39 @@ static VMVGA_PROPERTY_QUALIFIER Property vga_vmware_properties[] = {
+       VMVGA_PROPERTY_END
+ };
+ 
++/*
++ * ACPI description of the adapter, like a real display controller: one
++ * display output listed by _DOD, and a child device whose _ADR (0x100) is
++ * the output's ACPI id. Windows' display kernel reads the adapter's ACPI
++ * children while starting a WDDM driver (see the patch description). Same
++ * power-state methods as QEMU's VGA devices.
++ */
++static void vmsvga_build_aml(AcpiDevAmlIf *adev, Aml *scope)
++{
++    Aml *method, *pkg, *dev;
++
++    method = aml_method("_S1D", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_int(0)));
++    aml_append(scope, method);
++    method = aml_method("_S2D", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_int(0)));
++    aml_append(scope, method);
++    method = aml_method("_S3D", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_int(0)));
++    aml_append(scope, method);
++
++    /* _DOD: one output, "ACPI id scheme" bit 31 + display type "other" */
++    method = aml_method("_DOD", 0, AML_NOTSERIALIZED);
++    pkg = aml_package(1);
++    aml_append(pkg, aml_int(0x80000100));
++    aml_append(method, aml_return(pkg));
++    aml_append(scope, method);
++
++    dev = aml_device("DD01");
++    aml_append(dev, aml_name_decl("_ADR", aml_int(0x100)));
++    aml_append(scope, dev);
++}
++
+ static void vmsvga_class_init(ObjectClass *klass, VMVGA_CLASS_INIT_DATA data)
+ {
+     VPRINT("vmsvga_class_init was just executed\n");
+@@ -11976,6 +12010,7 @@ static void vmsvga_class_init(ObjectClass *klass, VMVGA_CLASS_INIT_DATA data)
+     dc->hotpluggable = false;
+ 
+     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    ACPI_DEV_AML_IF_CLASS(klass)->build_dev_aml = vmsvga_build_aml;
+ }
+ 
+ static TypeInfo vmsvga_info = {
+@@ -11986,6 +12021,7 @@ static TypeInfo vmsvga_info = {
+       .interfaces =
+           (InterfaceInfo[]){
+                 {INTERFACE_CONVENTIONAL_PCI_DEVICE},
++                {TYPE_ACPI_DEV_AML_IF},
+                 {},
+           },
+ };

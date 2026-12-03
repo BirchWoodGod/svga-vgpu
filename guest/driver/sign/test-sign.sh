@@ -33,7 +33,10 @@ sys=$dir/svgavgpu.sys
 "$osc" sign -h sha1 -certs "$keys/cert.pem" -key "$keys/key.pem" \
     -n "svga-vgpu display driver" -in "$sys" -out "$sys.signed" >/dev/null
 mv "$sys.signed" "$sys"
+"$osc" sign -h sha1 -certs "$keys/cert.pem" -key "$keys/key.pem" \
+    -n "svga-vgpu D3D driver" -in "$dir/svgaum.dll" -out "$dir/svgaum.dll.signed" >/dev/null
+mv "$dir/svgaum.dll.signed" "$dir/svgaum.dll"
 python3 -I "$here/mkcat.py" --cert "$keys/cert.pem" --key "$keys/key.pem" \
-    --out "$dir/svgavgpu.cat" "$sys" "$dir/svgavgpu.inf"
+    --out "$dir/svgavgpu.cat" "$sys" "$dir/svgaum.dll" "$dir/svgavgpu.inf"
 "$osc" verify -in "$sys" -CAfile "$keys/cert.pem" 2>&1 | grep -E 'Signature verification|Message digest|Number of' || true
 echo "test-signed package in $dir"
