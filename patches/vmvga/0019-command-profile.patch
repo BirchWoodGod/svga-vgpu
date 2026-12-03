@@ -1,0 +1,90 @@
+vmvga: VMVGA_PROF=1 prints host time per SVGA3D command id every 2 s
+
+--- a/hw/display/vmware_vga_3d.c	2026-12-03 13:03:10.203131897 -0600
++++ b/hw/display/vmware_vga_3d.c	2026-12-03 13:03:10.213131800 -0600
+@@ -19957,9 +19957,83 @@
+     }
+ }
+ 
++static bool vmsvga3d_fifo_command_impl(struct vmsvga_state_s *s,
++                                        uint32_t dx_context, uint32_t cmd,
++                                        int32_t *len, uint32_t fifo_start);
++
++/*
++ * VMVGA_PROF=1: host time per SVGA3D command id, summed and printed to
++ * stderr every 2 s (the 10 costliest ids, their counts, and the share of
++ * wall time spent executing commands).
++ */
++static struct {
++    int on;
++    int64_t last, busy;
++    uint64_t ns[2048], n[2048];
++} vmsvga3d_prof = { -1 };
++
++static void vmsvga3d_prof_report(int64_t now)
++{
++    unsigned i, k, best[10];
++    int64_t wall = now - vmsvga3d_prof.last;
++
++    for (k = 0; k < 10; k++) {
++        best[k] = 0;
++        for (i = 1; i < 2048; i++) {
++            unsigned j;
++            bool taken = false;
++            for (j = 0; j < k; j++) {
++                taken |= best[j] == i;
++            }
++            if (!taken && vmsvga3d_prof.ns[i] > vmsvga3d_prof.ns[best[k]]) {
++                best[k] = i;
++            }
++        }
++    }
++    fprintf(stderr, "VMVGA-PROF wall=%" PRId64 "ms busy=%" PRId64 "ms", wall / 1000000,
++            vmsvga3d_prof.busy / 1000000);
++    for (k = 0; k < 10 && vmsvga3d_prof.ns[best[k]]; k++) {
++        const VMSVGA3DCommandInfo *info = vmsvga3d_command_info(best[k]);
++        fprintf(stderr, " %s:%" PRIu64 "x%" PRIu64 "us",
++                info ? info->name : "?", vmsvga3d_prof.n[best[k]],
++                vmsvga3d_prof.ns[best[k]] / 1000);
++    }
++    fprintf(stderr, "\n");
++    memset(vmsvga3d_prof.ns, 0, sizeof(vmsvga3d_prof.ns));
++    memset(vmsvga3d_prof.n, 0, sizeof(vmsvga3d_prof.n));
++    vmsvga3d_prof.busy = 0;
++    vmsvga3d_prof.last = now;
++}
++
+ static bool vmsvga3d_fifo_command(struct vmsvga_state_s *s,
+-                                   uint32_t dx_context, uint32_t cmd,
+-                                   int32_t *len, uint32_t fifo_start)
++                                  uint32_t dx_context, uint32_t cmd,
++                                  int32_t *len, uint32_t fifo_start)
++{
++    int64_t t0, t1;
++    bool r;
++
++    if (vmsvga3d_prof.on < 0) {
++        vmsvga3d_prof.on = getenv("VMVGA_PROF") != NULL;
++        vmsvga3d_prof.last = get_clock();
++    }
++    if (!vmsvga3d_prof.on) {
++        return vmsvga3d_fifo_command_impl(s, dx_context, cmd, len, fifo_start);
++    }
++    t0 = get_clock();
++    r = vmsvga3d_fifo_command_impl(s, dx_context, cmd, len, fifo_start);
++    t1 = get_clock();
++    vmsvga3d_prof.ns[cmd & 2047] += t1 - t0;
++    vmsvga3d_prof.n[cmd & 2047]++;
++    vmsvga3d_prof.busy += t1 - t0;
++    if (t1 - vmsvga3d_prof.last > 2000000000LL) {
++        vmsvga3d_prof_report(t1);
++    }
++    return r;
++}
++
++static bool vmsvga3d_fifo_command_impl(struct vmsvga_state_s *s,
++                                        uint32_t dx_context, uint32_t cmd,
++                                        int32_t *len, uint32_t fifo_start)
+ {
+     const VMSVGA3DCommandInfo *info;
+     uint32_t payload_size = UINT32_MAX;

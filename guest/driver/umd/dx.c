@@ -1211,13 +1211,42 @@ static void ps_input_interp(const UINT *code, UINT interp[32])
     }
 }
 
+/*
+ * One signature entry per generic register: HLSL packs several variables
+ * into one register (e.g. a scalar in .x and a vector in .yzw), and the
+ * DDI lists them as separate entries without names. vmvga names generic
+ * entries by their order and links VS outputs to PS inputs by those
+ * names, so a PS input covering components of two packed VS outputs read
+ * zeros for some of them (Chupathingy a10: vertex colors -> black map,
+ * finding 28). Merging the masks keeps whole registers linked.
+ */
+static UINT merge_signature(const D3D10DDIARG_SIGNATURE_ENTRY *in, UINT n, D3D10DDIARG_SIGNATURE_ENTRY *out)
+{
+    UINT i, j, m = 0;
+    for (i = 0; i < n && m < 64; i++) {
+        if (in[i].SystemValue == 0) {
+            for (j = 0; j < m; j++)
+                if (out[j].SystemValue == 0 && out[j].Register == in[i].Register)
+                    break;
+            if (j < m) {
+                out[j].Mask |= in[i].Mask;
+                continue;
+            }
+        }
+        out[m++] = in[i];
+    }
+    return m;
+}
+
 static void create_shader(SVU_DEVICE *d, const UINT *code, D3D10DDI_HSHADER hShader, UINT type,
                           const D3D10DDIARG_STAGE_IO_SIGNATURES *sig)
 {
     SVU_SHADER *s = hShader.pDrvPrivate;
     UINT bytes = code[1] * 4;               /* token 1 = program length in DWORDs */
-    UINT nin = sig ? sig->NumInputSignatureEntries : 0;
-    UINT nout = sig ? sig->NumOutputSignatureEntries : 0;
+    D3D10DDIARG_SIGNATURE_ENTRY ins[64], outs[64];
+    D3D10DDIARG_STAGE_IO_SIGNATURES merged;
+    UINT nin = merge_signature(sig ? sig->pInputSignature : NULL, sig ? sig->NumInputSignatureEntries : 0, ins);
+    UINT nout = merge_signature(sig ? sig->pOutputSignature : NULL, sig ? sig->NumOutputSignatureEntries : 0, outs);
     UINT sigBytes = sizeof(SVGA3dDXShaderSignatureHeader) + (nin + nout) * sizeof(SVGA3dDXShaderSignatureEntry);
     SVK_UCMD_SHADER_BODY *b;
     SVGA3dDXShaderSignatureHeader *sh;
@@ -1240,6 +1269,9 @@ static void create_shader(SVU_DEVICE *d, const UINT *code, D3D10DDI_HSHADER hSha
     sh->numOutputSignatures = nout;
     sh->numPatchConstantSignatures = 0;
     e = (SVGA3dDXShaderSignatureEntry *)(sh + 1);
+    merged.pInputSignature = ins;
+    merged.pOutputSignature = outs;
+    sig = &merged;
     for (i = 0; i < nin + nout; i++, e++) {
         const D3D10DDIARG_SIGNATURE_ENTRY *in = i < nin ? &sig->pInputSignature[i]
                                                          : &sig->pOutputSignature[i - nin];
@@ -1348,6 +1380,13 @@ static void APIENTRY destroy_element_layout(D3D10DDI_HDEVICE hDev, D3D10DDI_HELE
     id_free(DEV(hDev), SVU_ID_ELEMENT, id);
 }
 
+/* D3D10_DDI_BLEND -> SVGA3dBlendOp: equal up to SRC_ALPHA_SAT (11); D3D has no
+   12/13, so BLEND_FACTOR (14) and the dual-source factors shift down by two. */
+static uint8 svga_blend(UINT b)
+{
+    return (uint8)(b >= 14 && b <= 19 ? b - 2 : b);
+}
+
 static void APIENTRY create_blend_state(D3D10DDI_HDEVICE hDev, const D3D10_1_DDI_BLEND_DESC *a,
                                         D3D10DDI_HBLENDSTATE h, D3D10DDI_HRTBLENDSTATE hRT)
 {
@@ -1363,21 +1402,21 @@ static void APIENTRY create_blend_state(D3D10DDI_HDEVICE hDev, const D3D10_1_DDI
     for (i = 0; i < SVGA3D_DX_MAX_RENDER_TARGETS && i < 8; i++) {
         const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *rt = &a->RenderTarget[a->IndependentBlendEnable ? i : 0];
         c->perRT[i].blendEnable = (uint8)rt->BlendEnable;
-        c->perRT[i].srcBlend = (uint8)rt->SrcBlend;
-        c->perRT[i].destBlend = (uint8)rt->DestBlend;
+        c->perRT[i].srcBlend = svga_blend(rt->SrcBlend);
+        c->perRT[i].destBlend = svga_blend(rt->DestBlend);
         c->perRT[i].blendOp = (uint8)rt->BlendOp;
-        c->perRT[i].srcBlendAlpha = (uint8)rt->SrcBlendAlpha;
-        c->perRT[i].destBlendAlpha = (uint8)rt->DestBlendAlpha;
+        c->perRT[i].srcBlendAlpha = svga_blend(rt->SrcBlendAlpha);
+        c->perRT[i].destBlendAlpha = svga_blend(rt->DestBlendAlpha);
         c->perRT[i].blendOpAlpha = (uint8)rt->BlendOpAlpha;
         c->perRT[i].renderTargetWriteMask = rt->RenderTargetWriteMask;
     }
     {
         const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *rt0 = &a->RenderTarget[0];
         if (*id < SVU_ID_MAX)
-            g_blend_mul[*id] = rt0->BlendEnable &&
+            g_blend_mul[*id] = (UCHAR)(rt0->BlendEnable &&
                                ((rt0->SrcBlend >= 7 && rt0->SrcBlend <= 10) ||
                                 (rt0->DestBlend >= 3 && rt0->DestBlend <= 10 && rt0->DestBlend != 5 &&
-                                 rt0->DestBlend != 6));
+                                 rt0->DestBlend != 6)) ? (rt0->SrcBlend == 9 && rt0->DestBlend == 1 ? 2 : 1) : 0);
     }
     svu_log("blend state %u: enable %u src %u dst %u op %u srcA %u dstA %u opA %u mask 0x%x a2c %u\n", *id,
             a->RenderTarget[0].BlendEnable, a->RenderTarget[0].SrcBlend, a->RenderTarget[0].DestBlend,
@@ -1513,6 +1552,15 @@ static void APIENTRY create_sampler(D3D10DDI_HDEVICE hDev, const D3D10_DDI_SAMPL
     c->borderColor.value[3] = a->BorderColor[3];
     c->minLOD = a->MinLOD;
     c->maxLOD = a->MaxLOD;
+    {
+        static int mip0 = -1;
+        if (mip0 < 0)
+            mip0 = dbg_flag("mip0");
+        if (mip0)
+            c->minLOD = c->maxLOD = 0.0f;
+    }
+    svu_log("sampler %u: filter 0x%x addr %u/%u/%u lod %d..%d bias %d cmp %u\n", *id, a->Filter, a->AddressU,
+            a->AddressV, a->AddressW, (int)a->MinLOD, (int)a->MaxLOD, (int)a->MipLODBias, a->ComparisonFunc);
 }
 
 static void APIENTRY destroy_sampler(D3D10DDI_HDEVICE hDev, D3D10DDI_HSAMPLER h)
@@ -1759,8 +1807,8 @@ static void APIENTRY draw_indexed(D3D10DDI_HDEVICE hDev, UINT count, UINT start,
     if (g_bisect > 0 && g_frame_draws++ >= g_bisect_k)
         return;
     if (g_nomul < 0)
-        g_nomul = dbg_flag("nomul");
-    if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && g_blend_mul[g_cur_blend])
+        g_nomul = dbg_flag("nomul") ? 1 : dbg_flag("nomul2") ? 2 : 0;
+    if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && g_blend_mul[g_cur_blend] >= (g_nomul == 2 ? 2 : 1))
         return;
     c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED, sizeof(*c));
     c->indexCount = count;

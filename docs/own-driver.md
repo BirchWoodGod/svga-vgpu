@@ -361,6 +361,29 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     the KMD's synchronous command buffers), not profiled yet. The map still presents black
     (even with HALO_GPU_DEBUG_FLAT=1) while the menu draws.
 
+27. **VS/GS output types:** vmvga refuses a shader whose generic output it can't type
+    ("SIGNATURE-REJECT ... integer-ambiguous", then "SHADER-REALIZE FAIL reason=dxbc" and a NULL
+    input layout). Generic VS/GS outputs are now typed float in the signature block.
+28. **Packed signature registers:** HLSL packs variables into one register (a scalar in .x and a
+    vector in .yzw); the DDI lists them as separate unnamed entries, vmvga names generic entries by
+    order and links VS outputs to PS inputs by those names, so a PS input spanning two packed VS
+    outputs read zeros. The UMD now merges generic entries per register (one mask). Suspected cause
+    of the black map (multiply passes: src DEST_COLOR, dst ZERO, output 0); verify.
+29. **Blend factors:** D3D10_DDI_BLEND and SVGA3dBlendOp agree only up to SRC_ALPHA_SAT (11);
+    D3D's BLEND_FACTOR (14) is SVGA's 12 and the dual-source factors shift likewise. Mapped now.
+30. **Performance:** the ~1 s frames were VidMm paging a 64 MB dynamic vertex buffer out of and into
+    the 128 MB VRAM segment every frame, each paging buffer submitted ~1 s after it was built
+    (KMD call timeline `svk_tl`). With `vgamem_mb=512` (QEMU's maximum) Chupathingy runs the a10
+    map at ~45 fps (median 22 ms/frame) and its menu at ~23 fps on Windows 7; host command execution
+    (QEMU `VMVGA_PROF=1`, patch 0019) is ~10-30% busy, the KMD spends ~25-35% of wall time spinning
+    on command buffers. Object tables grew to 32768 surfaces/MOBs (the map needs >4096; without it
+    AllocateCb fails with D3DERR_OUTOFVIDEOMEMORY and the device is removed).
+31. **Diagnosis switches** (files in `C:\svgadrv`, read once by the UMD): `trace` (one frame of
+    SVGA3D commands every 20 s), `dbg-nodepth`, `dbg-nocull`, `dbg-nostencil`, `dbg-mip0`,
+    `dbg-bisect` (draw only the first K indexed draws, K+25 every 3 s), `dbg-nomul` / `dbg-nomul2`
+    (skip draws whose blend reads the destination / pure DEST_COLOR multiplies). `dbg-nomul` made
+    the Pillar of Autumn appear (textured, unlit by the multiply passes).
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,
