@@ -35,6 +35,7 @@ static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG inde
 
 NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
 {
+    svk_tl("present", 0, 0);
     SVK_CMD_BLT *cmd = pArg->pDmaBuffer;
     ULONG nrects = pArg->SubRectCnt;
     ULONG size;
@@ -333,6 +334,7 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
     SVK_ADAPTER *a = hAdapter;
     
     a->LastSubmittedFence = pArg->SubmissionFenceId;
+    svk_tl("submit", pArg->SubmissionFenceId, pArg->Flags.Paging);
     SVK_LOG_FIRST(40, "Submit fence %u paging %u phys 0x%llx range %u-%u\n", pArg->SubmissionFenceId,
                   pArg->Flags.Paging, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart,
                   pArg->DmaBufferSubmissionStartOffset, pArg->DmaBufferSubmissionEndOffset);
@@ -363,6 +365,7 @@ NTSTATUS APIENTRY SvkPreemptCommand(const HANDLE hAdapter, const DXGKARG_PREEMPT
 NTSTATUS APIENTRY SvkQueryCurrentFence(const HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *pArg)
 {
     SVK_ADAPTER *a = hAdapter;
+    svk_tl("queryfence", a->LastCompletedFence, 0);
     pArg->CurrentFence = a->LastCompletedFence;
     return STATUS_SUCCESS;
 }

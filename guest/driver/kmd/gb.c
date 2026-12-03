@@ -52,12 +52,21 @@ void svk_free_contig(PVOID va)
 ULONG svk_id_get(SVK_ADAPTER *a, ULONG *map, ULONG max)
 {
     KIRQL irql = svk_lock(&a->IdLock);
-    ULONG id;
-    for (id = 1; id < max; id++) {
-        if ((map[id / 32] & (1u << (id % 32))) == 0) {
-            map[id / 32] |= 1u << (id % 32);
-            svk_unlock(&a->IdLock, irql);
-            return id;
+    ULONG id, k, w;
+    /* word-wise scan from a moving start (the tables hold up to 32768 ids) */
+    static ULONG hint[3];
+    ULONG *h = &hint[map == a->SidMap ? 0 : map == a->MobMap ? 1 : 2];
+    for (k = 0; k < max / 32; k++) {
+        w = (*h + k) % (max / 32);
+        if (map[w] != 0xffffffffu) {
+            for (id = w * 32; id < w * 32 + 32; id++) {
+                if (id != 0 && (map[id / 32] & (1u << (id % 32))) == 0) {
+                    map[id / 32] |= 1u << (id % 32);
+                    *h = w;
+                    svk_unlock(&a->IdLock, irql);
+                    return id;
+                }
+            }
         }
     }
     svk_unlock(&a->IdLock, irql);
@@ -121,7 +130,32 @@ NTSTATUS svk_cb_submit(SVK_ADAPTER *a, const void *cmds, ULONG bytes, ULONG cid,
                      (ULONG)a->CbPa.QuadPart | SVGA_CB_CONTEXT_0);
     svk_unlock(&a->RegLock, irql);
 
-    for (spins = 0; h->status == SVGA_CB_STATUS_NONE; spins++) {
+    {
+        static LONGLONG busy, t_last;
+        static ULONG n;
+        LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
+        for (spins = 0; h->status == SVGA_CB_STATUS_NONE; spins++) {
+            if (spins > 2000000) {          /* ~2 s */
+                SVK_LOG("cb %llu: no completion\n", h->id);
+                st = STATUS_IO_TIMEOUT;
+                break;
+            }
+            KeStallExecutionProcessor(1);
+        }
+        t1 = KeQueryPerformanceCounter(NULL);
+        busy += t1.QuadPart - t0.QuadPart;
+        n++;
+        if (t_last == 0)
+            t_last = t1.QuadPart;
+        if (t1.QuadPart - t_last > 2 * f.QuadPart) {
+            SVK_LOG("cb timing: %lu buffers, %lu ms waiting in %lu ms\n", n, (ULONG)(busy * 1000 / f.QuadPart),
+                    (ULONG)((t1.QuadPart - t_last) * 1000 / f.QuadPart));
+            busy = 0;
+            n = 0;
+            t_last = t1.QuadPart;
+        }
+    }
+    for (spins = 0; 0 && h->status == SVGA_CB_STATUS_NONE; spins++) {
         if (spins > 2000000) {          /* ~2 s */
             SVK_LOG("cb %llu: no completion\n", h->id);
             st = STATUS_IO_TIMEOUT;

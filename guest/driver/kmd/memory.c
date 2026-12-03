@@ -239,6 +239,10 @@ static PUCHAR vram_ptr(SVK_ADAPTER *a, LONGLONG segAddr, SIZE_T len)
  */
 NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *pArg)
 {
+    svk_tl(pArg->Operation == DXGK_OPERATION_TRANSFER ? "paging-transfer" : "paging", (ULONG)pArg->Operation,
+           pArg->Operation == DXGK_OPERATION_TRANSFER ?
+               (pArg->Transfer.Source.SegmentId << 28 | pArg->Transfer.Destination.SegmentId << 24 |
+                (ULONG)(pArg->Transfer.TransferSize >> 12)) : 0);
     SVK_ADAPTER *a = hAdapter;
     SVK_CMD_HDR nop;
 
@@ -248,6 +252,16 @@ NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGIN
     SVK_LOG_FIRST(40, "Paging op %d\n", (int)pArg->Operation);
     switch (pArg->Operation) {
     case DXGK_OPERATION_TRANSFER: {
+        {
+            const SVK_ALLOCATION *ta = pArg->Transfer.hAllocation;
+            static volatile LONG tn;
+            LONG k = InterlockedIncrement(&tn);
+            if (ta && (k <= 20 || k % 200 == 0))
+                SVK_LOG("transfer #%ld seg %u->%u size 0x%llx alloc type %u %ux%u fmt %u flags 0x%llx\n", k,
+                        pArg->Transfer.Source.SegmentId, pArg->Transfer.Destination.SegmentId,
+                        (ULONGLONG)pArg->Transfer.TransferSize, ta->Info.Type, ta->Info.Width, ta->Info.Height,
+                        ta->Info.SvgaFormat, ta->Info.SurfaceFlags);
+        }
         SIZE_T size = pArg->Transfer.TransferSize;
         UINT off = pArg->Transfer.TransferOffset;
         PUCHAR src = NULL, dst = NULL;

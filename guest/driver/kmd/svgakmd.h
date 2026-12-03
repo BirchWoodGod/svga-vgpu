@@ -38,6 +38,8 @@ void svk_debugcon_write(const char *p, size_t n);
 void svk_log_backtrace(const char *what);
 void svk_log_acpi_children(PDEVICE_OBJECT pdo, ULONG flags);
 /* Log only the first n times a site is reached (bring-up tracing). */
+/* timeline (bring-up profiling): calls 3000..3399 logged with a ms timestamp */
+void svk_tl(const char *what, ULONG a, ULONG b);
 #define SVK_LOG_FIRST(n, ...) do { static LONG c_; if (InterlockedIncrement(&c_) <= (n)) svk_log(__VA_ARGS__); } while (0)
 
 /*
@@ -153,8 +155,8 @@ typedef struct _SVK_CMD_BLT {
  */
 #define SVK_MAX_DMABUFS 256
 /* object table capacities (ids are below these) */
-#define SVK_ID_MAX_MOBS        4096
-#define SVK_ID_MAX_SURFACES    4096
+#define SVK_ID_MAX_MOBS        32768
+#define SVK_ID_MAX_SURFACES    32768   /* vmvga: SVGA3D_MAX_SURFACE_IDS */
 #define SVK_ID_MAX_DXCONTEXTS  64
 #define SVK_DMA_BUFFER_SIZE (256 * 1024)
 #define SVK_MAX_CMD_BYTES 4096

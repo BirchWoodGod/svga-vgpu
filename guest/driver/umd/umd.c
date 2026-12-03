@@ -171,7 +171,6 @@ static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CR
     svu_device_funcs(dev, f);
     if (FAILED(svu_device_init(dev)))
         return E_FAIL;
-
     fill_stubs(pArg->DXGIBaseDDI.pDXGIDDIBaseFunctions2, sizeof(DXGI1_1_DDI_BASE_FUNCTIONS),
                g_dxgi_stub_ptrs, 32);
     svu_dxgi_funcs(dev, pArg->DXGIBaseDDI.pDXGIDDIBaseFunctions2);

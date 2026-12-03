@@ -349,6 +349,21 @@ void svk_complete_fence(SVK_ADAPTER *a, UINT fence, BOOLEAN preempted, UINT pree
  * and WaitForVBlank wait for these notifications (without them a game that
  * paces itself on the display blocks forever).
  */
+void svk_tl(const char *what, ULONG a, ULONG b)
+{
+    static volatile LONG n;
+    static LARGE_INTEGER t0;
+    LONG k = InterlockedIncrement(&n);
+    LARGE_INTEGER f, t;
+    if (k < 3000 || k >= 3400)
+        return;
+    t = KeQueryPerformanceCounter(&f);
+    if (k == 3000)
+        t0 = t;
+    SVK_LOG("TL %lu.%03lu %s %lu %lu\n", (ULONG)((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart),
+            (ULONG)((t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart % 1000), what, a, b);
+}
+
 static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
     SVK_ADAPTER *a = Context;
@@ -359,6 +374,7 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Arg2);
     if (!a->VsyncOn || !a->Started)
         return;
+    svk_tl("vsync", 0, 0);
     RtlZeroMemory(&c, sizeof(c));
     c.Adapter = a;
     c.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -390,6 +406,7 @@ static NTSTATUS APIENTRY SvkControlInterrupt(const HANDLE hAdapter,
 {
     SVK_ADAPTER *a = hAdapter;
     SVK_LOG_FEW(20, "ControlInterrupt type %d enable %u\n", (int)InterruptType, EnableInterrupt);
+    svk_tl("ctlint", (ULONG)InterruptType, EnableInterrupt);
     if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC)
         svk_vsync_enable(a, EnableInterrupt);
     return STATUS_SUCCESS;

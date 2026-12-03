@@ -34,6 +34,7 @@ typedef struct _SVU_RESOURCE {
 #define SVU_CBRING_SIZE (128 * 1024)   /* per chunk */
 
 static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
+static void update_image(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, const D3D10_DDI_BOX *box);
 
 /* dynamic buffers at least this big are mapped through a write-watched shadow */
 #define SVU_SHADOW_MIN (256 * 1024)
@@ -96,6 +97,54 @@ static void id_free(SVU_DEVICE *d, UINT type, UINT id)
 /* Command stream                                                      */
 /* ------------------------------------------------------------------ */
 
+/* time spent in the runtime's callbacks (bring-up profiling), reported every ~2 s */
+static LONGLONG g_cbt[8], g_cbn[8], g_cbt_last;
+static const char *const g_cbt_name[8] = { "render", "lock-init", "lock-map", "lock-unmap", "lock-ring",
+                                           "lock-update", "present", "frame" };
+static __inline HRESULT svu_timed_end(int slot, LONGLONG t0, HRESULT hr)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    g_cbt[slot] += t.QuadPart - t0;
+    g_cbn[slot]++;
+    return hr;
+}
+static __inline LONGLONG svu_now(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+#define SVU_TIMED(slot, call) svu_timed_end((slot), svu_now(), (call))
+
+static void svu_timing_report(void)
+{
+    LARGE_INTEGER f;
+    LONGLONG now = svu_now();
+    char line[400];
+    int i, len;
+    QueryPerformanceFrequency(&f);
+    g_cbn[7]++;
+    if (g_cbt_last == 0) {
+        g_cbt_last = now;
+        return;
+    }
+    if (now - g_cbt_last < 2 * f.QuadPart)
+        return;
+    len = wsprintfA(line, "timing %lu ms, %lu frames:", (ULONG)((now - g_cbt_last) * 1000 / f.QuadPart),
+                    (ULONG)g_cbn[7]);
+    for (i = 0; i < 7; i++)
+        if (g_cbn[i])
+            len += wsprintfA(line + len, " %s %lu ms/%lu", g_cbt_name[i], (ULONG)(g_cbt[i] * 1000 / f.QuadPart),
+                             (ULONG)g_cbn[i]);
+    line[len++] = '\n';
+    line[len] = 0;
+    svu_log("%s", line);
+    ZeroMemory(g_cbt, sizeof(g_cbt));
+    ZeroMemory(g_cbn, sizeof(g_cbn));
+    g_cbt_last = now;
+}
+
 /* why the UMD submits: logged every 2000 submissions (bring-up profiling) */
 static const char *const g_flush_why[] = { "other", "full", "destroy", "map", "unmap",
                                            "cb-ring-wrap", "update", "flush-ddi", "present" };
@@ -115,8 +164,71 @@ static void svu_flush_why(int why, SVU_DEVICE *d)
     svu_flush(d);
 }
 
+/*
+ * Frame trace (bring-up): with C:\svgadrv\trace present, every SVGA3D
+ * command of one frame (all submissions between two presents) is logged
+ * with its first dwords, at most every 20 s and 12 frames per process.
+ */
+static int g_trace_on = -1;
+/* dbg-nomul: skip draws whose blend reads the destination (multiply passes) */
+static UCHAR g_blend_mul[SVU_ID_MAX];
+static UINT g_cur_blend = ~0u;
+
+/* bring-up switches: files C:\svgadrv\dbg-<name> (read once) */
+static int dbg_flag(const char *name)
+{
+    char path[64];
+    wsprintfA(path, "C:\\svgadrv\\dbg-%s", name);
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}          /* -1 unknown, 0 off, 1 armed */
+static BOOL g_trace_frame;
+static DWORD g_trace_last;
+static LONG g_trace_count;
+
+static void trace_dump(SVU_DEVICE *d)
+{
+    UINT off = 0, i;
+    char line[400];
+    while (off + 8 <= d->CmdUsed) {
+        const UINT32 *h = (const UINT32 *)((const UCHAR *)d->Cmd + off);
+        UINT n = h[1] / 4, k, len;
+        len = (UINT)wsprintfA(line, "T %u", h[0]);
+        for (k = 0; k < n && k < 16; k++)
+            len += (UINT)wsprintfA(line + len, " %x", h[2 + k]);
+        /* resources referenced from this command: patch offsets inside it */
+        for (i = 0; i < d->PatchUsed && len < 360; i++) {
+            UINT po = d->PatchList[i].PatchOffset;
+            if (po >= off + 8 && po < off + 8 + h[1])
+                len += (UINT)wsprintfA(line + len, " @%u=a%x", (po - off - 8) / 4,
+                                       d->AllocList[d->PatchList[i].AllocationIndex].hAllocation);
+        }
+        line[len++] = '\n';
+        line[len] = 0;
+        svu_log("%s", line);
+        off += 8 + h[1];
+    }
+}
+
+void svu_trace_present(void)
+{
+    if (g_trace_on < 0)
+        g_trace_on = GetFileAttributesA("C:\\svgadrv\\trace") != INVALID_FILE_ATTRIBUTES;
+    if (g_trace_frame) {
+        g_trace_frame = FALSE;
+        svu_log("T end of frame\n");
+    }
+    if (g_trace_on > 0 && GetTickCount() - g_trace_last > 20000 && g_trace_count < 12) {
+        g_trace_last = GetTickCount();
+        g_trace_count++;
+        g_trace_frame = TRUE;
+        svu_log("T frame %ld\n", g_trace_count);
+    }
+}
+
 void svu_flush(SVU_DEVICE *d)
 {
+    if (g_trace_frame)
+        trace_dump(d);
     D3DDDICB_RENDER r;
     HRESULT hr;
 
@@ -128,7 +240,7 @@ void svu_flush(SVU_DEVICE *d)
     r.NumAllocations = d->AllocUsed;
     r.NumPatchLocations = d->PatchUsed;
     r.hContext = d->hContext;
-    hr = d->KT->pfnRenderCb(d->hRTDevice.handle, &r);
+    hr = SVU_TIMED(0, d->KT->pfnRenderCb(d->hRTDevice.handle, &r));
     if (FAILED(hr))
         svu_log("RenderCb failed 0x%x\n", hr);
     d->Cmd = r.pNewCommandBuffer;
@@ -460,10 +572,11 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
     {
         static LONG n;
         if (FAILED(hr) || (a->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) ||
-            InterlockedIncrement(&n) <= 200)
-            svu_log("CreateResource dim %u fmt %u %ux%ux%u mips %u layers %u bind 0x%x usage %u misc 0x%x cpu 0x%x size %u -> 0x%x\n",
+            a->ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
+            InterlockedIncrement(&n) <= 3000)
+            svu_log("CreateResource dim %u fmt %u %ux%ux%u mips %u layers %u bind 0x%x usage %u misc 0x%x cpu 0x%x size %u init %u -> 0x%x a%x\n",
                     a->ResourceDimension, a->Format, w, h, r->Info.Depth, r->Mips, r->Layers,
-                    a->BindFlags, a->Usage, a->MiscFlags, a->MapFlags, r->Info.Size, hr);
+                    a->BindFlags, a->Usage, a->MiscFlags, a->MapFlags, r->Info.Size, a->pInitialDataUP != NULL, hr, ai.hAllocation);
     }
     if (FAILED(hr)) {
         d->UM->pfnSetErrorCb(d->hRTCoreLayer, hr);
@@ -484,7 +597,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
         UINT s, n = r->Mips * r->Layers;
         ZeroMemory(&lk, sizeof(lk));
         lk.hAllocation = r->hAlloc;
-        if (SUCCEEDED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk))) {
+        if (SUCCEEDED(SVU_TIMED(1, d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))) {
             for (s = 0; s < n; s++) {
                 const UCHAR *src = a->pInitialDataUP[s].pSysMem;
                 UINT pitch, slice, rows, depth, y, z, off;
@@ -502,8 +615,15 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
             ul.NumAllocations = 1;
             ul.phAllocations = &r->hAlloc;
             d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
-            u = cmd(d, SVGA_3D_CMD_UPDATE_GB_SURFACE, sizeof(*u));
-            ref_sid(d, &u->sid, r, TRUE);
+            /*
+             * Per subresource (UPDATE_GB_IMAGE), not UPDATE_GB_SURFACE: the
+             * host path for image updates is the one the rest of the driver
+             * uses (and is known good for buffers).
+             */
+            (void)u;
+            for (s = 0; s < n; s++)
+                if (a->pInitialDataUP[s].pSysMem)
+                    update_image(d, r, s, NULL);
         }
     }
 }
@@ -574,12 +694,12 @@ static void APIENTRY resource_map(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes
         lk.Flags.IgnoreSync = 1;  /* the app promises not to touch what queued draws read */
     else
         svu_flush_why(3, d);
-    hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+    hr = SVU_TIMED(2, d->KT->pfnLockCb(d->hRTDevice.handle, &lk));
     if (FAILED(hr) && lk.Flags.IgnoreSync) {
         /* VidMm refuses IgnoreSync for our VRAM segment: wait the old way */
         lk.Flags.IgnoreSync = 0;
         svu_flush_why(3, d);
-        hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+        hr = SVU_TIMED(2, d->KT->pfnLockCb(d->hRTDevice.handle, &lk));
     }
     if (FAILED(hr)) {
         svu_log("Map type %u sub %u -> 0x%x\n", type, sub, hr);
@@ -639,10 +759,10 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
             lk.Flags.IgnoreSync = 1;
         else
             svu_flush_why(4, d);                   /* queued draws still read the old contents */
-        if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk))) {
+        if (FAILED(SVU_TIMED(3, d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))) {
             lk.Flags.IgnoreSync = 0;
             svu_flush_why(4, d);
-            if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
+            if (FAILED(SVU_TIMED(3, d->KT->pfnLockCb(d->hRTDevice.handle, &lk))))
                 return;
         }
         for (i = 0; i < n; i++) {
@@ -748,7 +868,7 @@ static BOOL cb_update_ring(SVU_DEVICE *d, SVU_RESOURCE *r, const void *data)
     ZeroMemory(&lk, sizeof(lk));
     lk.hAllocation = ring->hAlloc;
     lk.Flags.WriteOnly = 1;
-    hr = d->KT->pfnLockCb(d->hRTDevice.handle, &lk);
+    hr = SVU_TIMED(4, d->KT->pfnLockCb(d->hRTDevice.handle, &lk));
     if (FAILED(hr)) {
         static LONG m;
         if (InterlockedIncrement(&m) <= 5)
@@ -820,7 +940,7 @@ static void APIENTRY update_subresource_up(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESO
     svu_flush_why(6, d);                   /* earlier draws see the old contents */
     ZeroMemory(&lk, sizeof(lk));
     lk.hAllocation = r->hAlloc;
-    if (FAILED(d->KT->pfnLockCb(d->hRTDevice.handle, &lk)))
+    if (FAILED(SVU_TIMED(5, d->KT->pfnLockCb(d->hRTDevice.handle, &lk))))
         return;
     for (z = 0; z < nz; z++)
         for (y = 0; y < nrows; y++)
@@ -876,6 +996,7 @@ static void APIENTRY create_rtv(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_CREATER
     (void)hRT;
     v->Id = id_alloc(d, SVU_ID_RTV);
     v->Res = RES(a->hDrvResource);
+    svu_log("view %s id %u a%x fmt %u dim %u\n", "RTV", v->Id, v->Res ? v->Res->hAlloc : 0, a->Format, a->ResourceDimension);
     c = cmd(d, SVGA_3D_CMD_DX_DEFINE_RENDERTARGET_VIEW, sizeof(*c));
     c->renderTargetViewId = v->Id;
     ref_sid(d, &c->sid, v->Res, TRUE);
@@ -911,6 +1032,9 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATES
     (void)hRT;
     v->Id = id_alloc(d, SVU_ID_SRV);
     v->Res = RES(a->hDrvResource);
+    svu_log("view %s id %u a%x fmt %u dim %u mip %u+%u slice %u+%u\n", "SRV", v->Id, v->Res ? v->Res->hAlloc : 0,
+            a->Format, a->ResourceDimension, a->Tex2D.MostDetailedMip, a->Tex2D.MipLevels,
+            a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize);
     c = cmd(d, SVGA_3D_CMD_DX_DEFINE_SHADERRESOURCE_VIEW, sizeof(*c));
     c->shaderResourceViewId = v->Id;
     ref_sid(d, &c->sid, v->Res, FALSE);
@@ -971,6 +1095,7 @@ static void APIENTRY create_dsv(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATED
     (void)hRT;
     v->Id = id_alloc(d, SVU_ID_DSV);
     v->Res = RES(a->hDrvResource);
+    svu_log("view %s id %u a%x fmt %u dim %u\n", "DSV", v->Id, v->Res ? v->Res->hAlloc : 0, a->Format, a->ResourceDimension);
     c = cmd(d, SVGA_3D_CMD_DX_DEFINE_DEPTHSTENCIL_VIEW, sizeof(*c));
     c->depthStencilViewId = v->Id;
     ref_sid(d, &c->sid, v->Res, TRUE);
@@ -1125,6 +1250,14 @@ static void create_shader(SVU_DEVICE *d, const UINT *code, D3D10DDI_HSHADER hSha
         if (i < nin && type == SVGA3D_SHADERTYPE_PS && in->SystemValue == 0 && in->Register < 32 &&
             interp[in->Register] >= VGPU10_INTERPOLATION_LINEAR)
             e->componentType = SVGADX_SIGNATURE_REGISTER_COMPONENT_FLOAT;
+        /*
+         * Vertex/geometry shader outputs feed the interpolators: float. vmvga
+         * refuses an output it can't type ("integer-ambiguous", e.g. a
+         * register written by a mov of a value also used as an int), and
+         * the whole map then drew nothing (Chupathingy a10, finding 27).
+         */
+        if (i >= nin && type != SVGA3D_SHADERTYPE_PS && in->SystemValue == 0)
+            e->componentType = SVGADX_SIGNATURE_REGISTER_COMPONENT_FLOAT;
         e->minPrecision = 0;
     }
     svu_log("CreateShader id %u type %u %u bytes, signatures %u in %u out\n", s->Id, type, bytes, nin, nout);
@@ -1238,6 +1371,18 @@ static void APIENTRY create_blend_state(D3D10DDI_HDEVICE hDev, const D3D10_1_DDI
         c->perRT[i].blendOpAlpha = (uint8)rt->BlendOpAlpha;
         c->perRT[i].renderTargetWriteMask = rt->RenderTargetWriteMask;
     }
+    {
+        const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *rt0 = &a->RenderTarget[0];
+        if (*id < SVU_ID_MAX)
+            g_blend_mul[*id] = rt0->BlendEnable &&
+                               ((rt0->SrcBlend >= 7 && rt0->SrcBlend <= 10) ||
+                                (rt0->DestBlend >= 3 && rt0->DestBlend <= 10 && rt0->DestBlend != 5 &&
+                                 rt0->DestBlend != 6));
+    }
+    svu_log("blend state %u: enable %u src %u dst %u op %u srcA %u dstA %u opA %u mask 0x%x a2c %u\n", *id,
+            a->RenderTarget[0].BlendEnable, a->RenderTarget[0].SrcBlend, a->RenderTarget[0].DestBlend,
+            a->RenderTarget[0].BlendOp, a->RenderTarget[0].SrcBlendAlpha, a->RenderTarget[0].DestBlendAlpha,
+            a->RenderTarget[0].BlendOpAlpha, a->RenderTarget[0].RenderTargetWriteMask, a->AlphaToCoverageEnable);
 }
 
 static void APIENTRY destroy_blend_state(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE h)
@@ -1259,9 +1404,23 @@ static void APIENTRY create_depth_stencil_state(D3D10DDI_HDEVICE hDev, const D3D
     c = cmd(d, SVGA_3D_CMD_DX_DEFINE_DEPTHSTENCIL_STATE, sizeof(*c));
     c->depthStencilId = *id;
     c->depthEnable = (uint8)a->DepthEnable;
+    {
+        static int nodepth = -1;
+        if (nodepth < 0)
+            nodepth = dbg_flag("nodepth");
+        if (nodepth)
+            c->depthEnable = 0;
+    }
     c->depthWriteMask = (SVGA3dDepthWriteMask)a->DepthWriteMask;
     c->depthFunc = (SVGA3dComparisonFunc)a->DepthFunc;
     c->stencilEnable = (uint8)a->StencilEnable;
+    {
+        static int nostencil = -1;
+        if (nostencil < 0)
+            nostencil = dbg_flag("nostencil");
+        if (nostencil)
+            c->stencilEnable = 0;
+    }
     c->frontEnable = (uint8)a->FrontEnable;
     c->backEnable = (uint8)a->BackEnable;
     c->stencilReadMask = a->StencilReadMask;
@@ -1274,6 +1433,11 @@ static void APIENTRY create_depth_stencil_state(D3D10DDI_HDEVICE hDev, const D3D
     c->backStencilDepthFailOp = (uint8)a->BackFace.StencilDepthFailOp;
     c->backStencilPassOp = (uint8)a->BackFace.StencilPassOp;
     c->backStencilFunc = (SVGA3dComparisonFunc)a->BackFace.StencilFunc;
+    svu_log("depth state %u: enable %u write %u func %u stencil %u rd 0x%x wr 0x%x front %u/%u/%u func %u back %u/%u/%u func %u\n",
+            *id, a->DepthEnable, a->DepthWriteMask, a->DepthFunc, a->StencilEnable, a->StencilReadMask,
+            a->StencilWriteMask, a->FrontFace.StencilFailOp, a->FrontFace.StencilDepthFailOp,
+            a->FrontFace.StencilPassOp, a->FrontFace.StencilFunc, a->BackFace.StencilFailOp,
+            a->BackFace.StencilDepthFailOp, a->BackFace.StencilPassOp, a->BackFace.StencilFunc);
 }
 
 static void APIENTRY destroy_depth_stencil_state(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILSTATE h)
@@ -1296,15 +1460,26 @@ static void APIENTRY create_rasterizer_state(D3D10DDI_HDEVICE hDev, const D3D10_
     c->rasterizerId = *id;
     c->fillMode = (uint8)a->FillMode;
     c->cullMode = (SVGA3dCullMode)a->CullMode;
+    {
+        static int nocull = -1;
+        if (nocull < 0)
+            nocull = dbg_flag("nocull");
+        if (nocull) {
+            c->cullMode = SVGA3D_CULL_NONE;
+            c->scissorEnable = 0;
+        }
+    }
     c->frontCounterClockwise = (uint8)a->FrontCounterClockwise;
     c->depthBias = a->DepthBias;
     c->depthBiasClamp = a->DepthBiasClamp;
     c->slopeScaledDepthBias = a->SlopeScaledDepthBias;
     c->depthClipEnable = (uint8)a->DepthClipEnable;
-    c->scissorEnable = (uint8)a->ScissorEnable;
+    c->scissorEnable = dbg_flag("nocull") ? 0 : (uint8)a->ScissorEnable;
     c->multisampleEnable = (SVGA3dMultisampleRastEnable)a->MultisampleEnable;
     c->antialiasedLineEnable = (uint8)a->AntialiasedLineEnable;
     c->lineWidth = 1.0f;
+    svu_log("raster state %u: fill %u cull %u ccw %u clip %u scissor %u\n", *id, a->FillMode, a->CullMode,
+            a->FrontCounterClockwise, a->DepthClipEnable, a->ScissorEnable);
 }
 
 static void APIENTRY destroy_rasterizer_state(D3D10DDI_HDEVICE hDev, D3D10DDI_HRASTERIZERSTATE h)
@@ -1357,6 +1532,7 @@ static void APIENTRY set_blend_state(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE
 {
     SVGA3dCmdDXSetBlendState *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_SET_BLEND_STATE, sizeof(*c));
     c->blendId = state_id(h.pDrvPrivate);
+    g_cur_blend = c->blendId;
     c->blendFactor[0] = factor[0];
     c->blendFactor[1] = factor[1];
     c->blendFactor[2] = factor[2];
@@ -1550,9 +1726,43 @@ static void APIENTRY draw(D3D10DDI_HDEVICE hDev, UINT count, UINT start)
     c->startVertexLocation = start;
 }
 
+/*
+ * dbg-bisect: draw only the first K indexed draws of each frame, K rising by
+ * 25 every 3 s (logged), to find a draw that blacks out the picture.
+ */
+static int g_bisect = -1;
+static int g_nomul = -1;
+static UINT g_bisect_k, g_frame_draws;
+static DWORD g_bisect_t;
+
+void svu_bisect_present(void)
+{
+    if (g_bisect < 0)
+        g_bisect = dbg_flag("bisect");
+    if (g_bisect > 0) {
+        if (g_bisect_t == 0)
+            g_bisect_t = GetTickCount();
+        if (g_frame_draws < 150)        /* menus: wait for the map */
+            g_bisect_t = GetTickCount();
+        else if (GetTickCount() - g_bisect_t > 3000) {
+            g_bisect_t = GetTickCount();
+            g_bisect_k += 25;
+            svu_log("bisect: %u of %u draws\n", g_bisect_k, g_frame_draws);
+        }
+    }
+    g_frame_draws = 0;
+}
+
 static void APIENTRY draw_indexed(D3D10DDI_HDEVICE hDev, UINT count, UINT start, INT base)
 {
-    SVGA3dCmdDXDrawIndexed *c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED, sizeof(*c));
+    SVGA3dCmdDXDrawIndexed *c;
+    if (g_bisect > 0 && g_frame_draws++ >= g_bisect_k)
+        return;
+    if (g_nomul < 0)
+        g_nomul = dbg_flag("nomul");
+    if (g_nomul > 0 && g_cur_blend < SVU_ID_MAX && g_blend_mul[g_cur_blend])
+        return;
+    c = cmd(DEV(hDev), SVGA_3D_CMD_DX_DRAW_INDEXED, sizeof(*c));
     c->indexCount = count;
     c->startIndexLocation = start;
     c->baseVertexLocation = base;
@@ -1621,6 +1831,9 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
     SVU_RESOURCE *dst = (SVU_RESOURCE *)p->hDstResource;
     DXGIDDICB_PRESENT cb;
     HRESULT hr;
+    void svu_trace_present(void);
+    if (g_trace_frame && src)
+        svu_log("T present src a%x\n", src->hAlloc);
 
     /*
      * Milestone 3: the picture goes through guest memory. Copy the back
@@ -1640,12 +1853,18 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
         ref_sid(d, &rb->sid, &sh, TRUE);
     }
     svu_flush_why(8, d);
+    svu_trace_present();
+    svu_timing_report();
+    {
+        void svu_bisect_present(void);
+        svu_bisect_present();
+    }
     ZeroMemory(&cb, sizeof(cb));
     cb.hSrcAllocation = src ? (src->hShadow ? src->hShadow : src->hAlloc) : 0;
     cb.hDstAllocation = dst ? dst->hAlloc : 0;
     cb.pDXGIContext = p->pDXGIContext;
     cb.hContext = d->hContext;
-    hr = d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb);
+    hr = SVU_TIMED(6, d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb));
     if (FAILED(hr))
         svu_log("PresentCb 0x%x\n", hr);
     return hr;
@@ -1828,3 +2047,4 @@ void svu_dxgi_funcs(SVU_DEVICE *d, DXGI1_1_DDI_BASE_FUNCTIONS *f)
     f->pfnSetResourcePriority = (void *)dxgi_ok;
     f->pfnQueryResourceResidency = (void *)dxgi_ok;
 }
+

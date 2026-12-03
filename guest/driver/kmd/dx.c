@@ -246,6 +246,7 @@ void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *ctx)
 
 NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg)
 {
+    svk_tl("render", pArg->CommandLength, 0);
     /* Windows 7 passes the device here, not the context: accept both. */
     SVK_CONTEXT *ctx = hContext;
     SVK_DXSTREAM_HDR *h = pArg->pDmaBuffer;
