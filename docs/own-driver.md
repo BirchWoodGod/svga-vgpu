@@ -521,7 +521,7 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     copy runs after every earlier draw that read it). Vertex/index bindings and copies add the
     buffer's offset; `ref_sid` maps a suballocated resource to its heap. a10 uses 8 heaps for
     ~800 buffers (one surface id each instead of one per buffer). Switch: `dbg-nosuballoc`.
-49. **Screen refresh on Windows 11.** A DX stream marks the screen dirty only when one of its
+49. **Screen refresh on Windows 11 (superseded by 51).** A DX stream marks the screen dirty only when one of its
     allocations overlaps the scanned-out primary's memory, and the vsync tick re-blits only
     once that buffer's fence has completed (the readback has landed); before, every DX
     stream of any app caused a full-screen re-blit at 30 Hz, possibly before its readback ran.
@@ -539,6 +539,49 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     (readback exact, 1254 frames in 20 s, was ~50 fps); the session-0 d3d11test run now fails with
     0x887a0022 before the UMD is loaded (it passed in job 426; not chased). Taskbar acrylic still
     missing (DWM logs no failing call; suspects: the backdrop copy/SRV of a rotated back buffer).
+
+### Windows 11 screen updates, OpenResource (2026-12-03 night, `own-driver-d3d11`)
+
+51. **The screen showed whatever sat at the GDI primary's address (root cause of the flaky
+    Windows 11 display).** Finding 44 was wrong about where DWM's picture goes: dxgkrnl never
+    executes DWM's flips for our WDDM 1.1 driver, and DWM composes into a 3-buffer flip swap chain
+    of its own. A per-stream statistic (DX allocations of screen size, by address) showed the three
+    buffers at e.g. 0x80000000, 0x833d2000 and 0x836d2000: one of them happened to sit where the
+    GDI primary had been (VidMm paged the primary out once DWM owned the source), and the screen
+    object was *backed by that VRAM* (vmvga binds its frontend directly to the backing store; the
+    blit only signals the update). So the screen showed every third DWM frame at best (a stale
+    buffer: d3d11test window and Start menu never appear), and nothing of DWM's at all when that
+    address held another allocation (boot "garbage", a half repaint after Start). QMP `pmemsave` of
+    the scan-out address matched the screenshot byte for byte. 6072a71's narrower dirty test made
+    it worse (and could starve: the dirty fence moved on with every new stream), but the old
+    "re-blit after any DX stream" had the same wrong source. Fix: the UMD puts a private
+    `SVK_UCMD_FLIP` (the flipped allocation's sid) after the flip's readback; the KMD queues
+    (address, pitch, fence), and the vsync tick (30 Hz) shows the newest flip whose fence has
+    completed (older finished ones are skipped, unfinished ones wait: no starvation). The screen
+    object is now defined **without a backing store**: vmvga keeps its own copy, and
+    `DEFINE_GMRFB` + `BLIT_GMRFB_TO_SCREEN` copy into it from the primary (present blts, Windows 7)
+    or from the flipped buffer, so nothing on screen depends on what VRAM holds later. Paging
+    transfers move the screen's source and queued flips along (`svk_screen_paging`). The KMD logs
+    `screen 10 s: flips N shown M ...` on Windows 8+. Result over 7 boots: old build 0 of 3 correct
+    (2 garbage for the whole run, 1 frozen), new builds 8 of 8 correct.
+52. **OpenResource was a logging stub (taskbar/Start menu background, DWM crashes).** DWM opens the
+    shell's and apps' shared surfaces; with the stub, the opened resource's driver data was whatever
+    the runtime's memory held. Since the buffer heap (finding 48) that included a random `Heap`
+    pointer: DWM's WER dumps (C:\dumps, decoded with a small minidump reader) showed access
+    violations in svgaum.dll `ref_sid` and `heap_mark` (from `destroy_resource`), DWM restarting
+    up to 3 times per boot, often right when the Start menu opened. `OpenResource` now fills the
+    resource from the creator's `SVK_ALLOC_INFO` (allocation private data: size, format,
+    mips/layers, bind flags; DXGI format and dimension derived), marks it `Opened`, and
+    `DestroyResource` doesn't deallocate an opened allocation. With it the taskbar background, the
+    Start menu (acrylic) and window title text draw (`docs/own-driver-win11-startmenu.jpg`), and no DWM dump in 4 boots. The session-0 d3d11test
+    (0x887a0022 before our UMD loads) is still flaky and not tied to the crashes: it passed in 2
+    of these 4 boots.
+53. **Numbers (Windows 11, d3d11test windowed, frames in 20 s; host load average from other
+    agents' jobs in brackets):** old build 1947 (25-30), 1930 (18-24), 2106 (10-15); flip fix
+    only 1797 (19-27), 1829 (19-24), 1966 (27-34), 1733 (22-27); flip fix + OpenResource 2103
+    (15-20), 1913 (15-19), 1913 (18-20), 1826 (24-29); session 0 2040 and 2019 when it ran. The
+    copy per shown flip (a full 1024x768 blit at most 30 times a second) is not measurable
+    against the load noise.
 
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
