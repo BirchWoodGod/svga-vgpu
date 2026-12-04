@@ -24,6 +24,7 @@ typedef struct _SVU_ADAPTER {
     const D3DDDI_ADAPTERCALLBACKS *Callbacks;
 } SVU_ADAPTER;
 
+#define SVU_UP_CHUNKS 8          /* upload ring: chunks used in turn, one per submission at least */
 typedef struct _SVU_DEVICE {
     SVU_ADAPTER *Adapter;
     D3D10DDI_HRTDEVICE hRTDevice;
@@ -48,6 +49,7 @@ typedef struct _SVU_DEVICE {
        buffer writes a fresh slice here instead of waiting for the GPU */
     void *CbChunk[8];            /* SVU_RESOURCE, 128 KB each, used round robin */
     UINT CbCur, CbRingOff;
+    UINT CbGen[8];               /* bumped each time a chunk is reused: older slices are gone */
     BOOL CbRingFailed;
     BOOL CbAdvance;              /* a submission happened: start a fresh chunk */
     void *BoundCb[3][16];        /* SVU_RESOURCE bound per VS/PS/GS slot */
@@ -62,9 +64,10 @@ typedef struct _SVU_DEVICE {
     void *BufHeap[256];          /* SVU_BUFHEAP */
     UINT BufHeaps, BufHeapCur;
     /* their initial data goes through this upload ring, then a GPU copy */
-    void *UpChunk[4];            /* SVU_RESOURCE, 1 MB each */
-    UINT UpGen[4];               /* AllocGen when last written (unsubmitted use) */
+    void *UpChunk[SVU_UP_CHUNKS]; /* SVU_RESOURCE, 1 MB each */
+    UINT UpGen[SVU_UP_CHUNKS];   /* AllocGen when last written (unsubmitted use) */
     UINT UpCur, UpOff;
+    BOOL UpAdvance;              /* a submission happened: start a fresh chunk */
     BOOL UpFailed;
     BOOL InAmortized;            /* inside pfnPerformAmortizedProcessingCb */
 } SVU_DEVICE;

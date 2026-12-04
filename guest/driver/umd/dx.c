@@ -28,7 +28,7 @@ typedef struct _SVU_RESOURCE {
     UCHAR *Shadow;               /* big dynamic buffers: Map writes here (write-watched pages) */
     BOOL InRing;                 /* constant buffer: current contents live in the device's CB ring */
     struct _SVU_RESOURCE *RingChunk;
-    UINT RingOff;
+    UINT RingOff, RingIdx, RingGen; /* slice of chunk RingIdx, valid while its CbGen is RingGen */
     UCHAR *DbgCopy;              /* dbg-srvdump: last constant buffer contents written */
     UINT InitNzSrc, InitNzMem;
     UINT RefGen, RefIdx;
@@ -64,14 +64,23 @@ typedef struct _SVU_BUFHEAP {
     UINT Live;
 } SVU_BUFHEAP;
 static volatile LONG g_sub_live, g_sub_fallback, g_heap_count;
-static volatile LONG g_amortized, g_destroys;
+static volatile LONG g_amortized, g_destroys, g_map_upload;
 
 static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
 static void update_image(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, const D3D10_DDI_BOX *box);
 static int dbg_srvdump_on(void);
+static BOOL cb_update_ring(SVU_DEVICE *d, SVU_RESOURCE *r, const void *data);
+static BOOL upload_to(SVU_DEVICE *d, SVU_RESOURCE *dst, UINT dstOff, const void *data, UINT size);
 
-/* dynamic buffers at least this big are mapped through a write-watched shadow */
-#define SVU_SHADOW_MIN (256 * 1024)
+/*
+ * Every dynamic buffer is mapped through a write-watched shadow in system
+ * memory; Unmap sends the written pages through the upload ring (constant
+ * buffers: into the CB ring), in stream order, without waiting for the GPU.
+ * (Was 256 KB and up only: DWM maps small dynamic vertex/constant buffers
+ * with WRITE_DISCARD ~50 times a frame, and each map flushed and waited for
+ * the device: docs/own-driver.md finding 63.)
+ */
+#define SVU_SHADOW_MIN 1
 
 typedef struct _SVU_VIEW {
     UINT Id;                     /* cotable id: keep first (input layouts and states read it) */
@@ -183,7 +192,14 @@ static __inline LONGLONG svu_now(void)
     QueryPerformanceCounter(&t);
     return t.QuadPart;
 }
-#define SVU_TIMED(slot, call) svu_timed_end((slot), svu_now(), (call))
+/*
+ * The start time must be taken before the call: as function arguments the
+ * order is unspecified (clang evaluated the call first, so every time read
+ * 0 ms and the DWM numbers in finding 56 were wrong). The comma operator is
+ * a sequence point; one shared start variable (good enough for profiling).
+ */
+static LONGLONG g_timed_t0;          /* profiling only: a race between threads costs one sample */
+#define SVU_TIMED(slot, call) (g_timed_t0 = svu_now(), svu_timed_end((slot), g_timed_t0, (call)))
 
 static volatile LONG g_live_res;   /* resources with an allocation (leak check) */
 static volatile LONG g_live_class[8]; /* vb-immutable vb ib cb tex rt/ds staging other */
@@ -219,9 +235,9 @@ static void svu_timing_report(void)
             len += wsprintfA(line + len, " %s %lu ms/%lu", g_cbt_name[i], (ULONG)(g_cbt[i] * 1000 / f.QuadPart),
                              (ULONG)g_cbn[i]);
     len += wsprintfA(line + len, " live %ld (vbi %ld vb %ld ib %ld cb %ld tex %ld rt %ld stg %ld other %ld)"
-                     " sub %ld heaps %ld fallback %ld destroys %ld amortized %ld", g_live_res,
+                     " sub %ld heaps %ld fallback %ld destroys %ld amortized %ld map-upload %ld", g_live_res,
                      g_live_class[0], g_live_class[1], g_live_class[2], g_live_class[3], g_live_class[4],
-                     g_live_class[5], g_live_class[6], g_live_class[7], g_sub_live, g_heap_count, g_sub_fallback, g_destroys, g_amortized);
+                     g_live_class[5], g_live_class[6], g_live_class[7], g_sub_live, g_heap_count, g_sub_fallback, g_destroys, g_amortized, g_map_upload);
     line[len++] = '\n';
     line[len] = 0;
     svu_log("%s", line);
@@ -233,7 +249,7 @@ static void svu_timing_report(void)
 /* why the UMD submits: logged every 2000 submissions (bring-up profiling) */
 static const char *const g_flush_why[] = { "other", "full", "destroy", "map", "unmap",
                                            "cb-ring-wrap", "update", "flush-ddi", "present" };
-static LONG g_flush_count[9];
+static LONG g_flush_count[10];
 
 static void svu_flush_why(int why, SVU_DEVICE *d)
 {
@@ -351,6 +367,7 @@ void svu_flush(SVU_DEVICE *d)
     d->CmdUsed = d->AllocUsed = d->PatchUsed = 0;
     d->AllocGen++;
     d->CbAdvance = TRUE;
+    d->UpAdvance = TRUE;
 }
 
 /* Reserve room for one command (id + body); returns the body. */
@@ -756,12 +773,25 @@ static BOOL upload_to(SVU_DEVICE *d, SVU_RESOURCE *dst, UINT dstOff, const void 
     HRESULT hr;
     if (d->UpFailed || need > SVU_UP_SIZE)
         return FALSE;
-    if (d->UpOff + need > SVU_UP_SIZE) {
-        d->UpCur = (d->UpCur + 1) % 4;
+    if (dst->Dimension != D3D10DDIRESOURCE_BUFFER || dstOff > dst->Info.Width || size > dst->Info.Width - dstOff) {
+        /* never let the device copy past a buffer's end (host GPU fault) */
+        SVU_LOG_FEW(10, "upload ring: refused copy of %u bytes at %u into a %u-byte resource (dim %u)\n", size, dstOff,
+                    dst->Info.Width, dst->Dimension);
+        return FALSE;
+    }
+    /*
+     * Locking a chunk waits for submitted work that reads it: after each
+     * submission move on to the next chunk, so the lock waits only for work
+     * SVU_UP_CHUNKS submissions back (Map of dynamic buffers comes here on
+     * every Unmap).
+     */
+    if (d->UpOff + need > SVU_UP_SIZE || (d->UpAdvance && d->UpOff)) {
+        d->UpCur = (d->UpCur + 1) % SVU_UP_CHUNKS;
         d->UpOff = 0;
         if (d->UpChunk[d->UpCur] && d->UpGen[d->UpCur] == d->AllocGen)
             svu_flush_why(5, d);
     }
+    d->UpAdvance = FALSE;
     cur = d->UpCur;
     if (d->UpChunk[cur] == NULL) {
         d->UpChunk[cur] = plain_buffer(d, SVU_UP_SIZE, D3D10_DDI_BIND_VERTEX_BUFFER,
@@ -845,7 +875,7 @@ static void heaps_free(SVU_DEVICE *d)
         InterlockedDecrement(&g_heap_count);
     }
     d->BufHeaps = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < SVU_UP_CHUNKS; i++) {
         if (d->UpChunk[i])
             plain_buffer_free(d, d->UpChunk[i]);
         d->UpChunk[i] = NULL;
@@ -964,6 +994,8 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
     if (a->ResourceDimension == D3D10DDIRESOURCE_BUFFER && a->Usage == D3D10_DDI_USAGE_DYNAMIC &&
         r->Info.Size >= SVU_SHADOW_MIN) {
         r->Shadow = VirtualAlloc(NULL, r->Info.Size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+        if (r->Shadow && a->pInitialDataUP && a->pInitialDataUP[0].pSysMem)
+            CopyMemory(r->Shadow, a->pInitialDataUP[0].pSysMem, r->Info.Width < r->Info.Size ? r->Info.Width : r->Info.Size);
         if (r->Shadow)
             ResetWriteWatch(r->Shadow, r->Info.Size);
     }
@@ -1163,10 +1195,6 @@ static void APIENTRY resource_map(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes
     HRESULT hr;
     (void)flags;
 
-    if (r->InRing) {
-        r->InRing = FALSE;        /* mapped in place again: its slots go back to it */
-        rebind_cb(d, r);
-    }
     if (r->Shadow && type != D3D10_DDI_MAP_READ && type != D3D10_DDI_MAP_READWRITE) {
         /* the GPU copy is updated at Unmap from the pages written */
         r->Mapped = TRUE;
@@ -1176,6 +1204,10 @@ static void APIENTRY resource_map(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes
         out->RowPitch = r->Info.Width;
         out->DepthPitch = r->Info.Width;
         return;
+    }
+    if (r->InRing) {
+        r->InRing = FALSE;        /* mapped in place again: its slots go back to it */
+        rebind_cb(d, r);
     }
     if (type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE) {
         SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
@@ -1243,14 +1275,70 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
     if (!r->Mapped)
         return;
     if (r->Shadow && r->MappedType != D3D10_DDI_MAP_READ && r->MappedType != D3D10_DDI_MAP_READWRITE) {
-        static PVOID pages[65536];   /* 256 MB of 4 KB pages */
-        ULONG_PTR n = ARRAYSIZE(pages), i;
+        /*
+         * Per call, not static: every dynamic buffer comes here now, from any
+         * of the process's threads (DWM has several devices), and a shared
+         * page list raced into garbage ranges.
+         */
+        PVOID stackPages[64], *pages = stackPages;
+        ULONG_PTR maxp = ((ULONG_PTR)r->Info.Size + 4095) / 4096, n, i;
         ULONG psize;
-        UINT lo = ~0u, hi = 0;
+        UINT lo = ~0u, hi = 0, wr;
         D3DDDICB_LOCK lk;
         r->Mapped = FALSE;
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, r->Shadow, r->Info.Size, pages, &n, &psize) != 0 || n == 0)
+        if (maxp > ARRAYSIZE(stackPages) &&
+            (pages = HeapAlloc(GetProcessHeap(), 0, maxp * sizeof(PVOID))) == NULL)
             return;
+        n = maxp;
+        wr = GetWriteWatch(WRITE_WATCH_FLAG_RESET, r->Shadow, r->Info.Size, pages, &n, &psize);
+        for (i = 0; wr == 0 && i < n; i++) {
+            UINT off = (UINT)((UCHAR *)pages[i] - r->Shadow);
+            UINT len;
+            if ((UCHAR *)pages[i] < r->Shadow || off >= r->Info.Size)
+                continue;
+            len = off + psize > r->Info.Size ? r->Info.Size - off : psize;
+            if (off < lo) lo = off;
+            if (off + len > hi) hi = off + len;
+        }
+        if (pages != stackPages)
+            HeapFree(GetProcessHeap(), 0, pages);
+        if (wr != 0 || hi == 0)
+            return;
+        /*
+         * A buffer's bytes are Info.Width; Info.Size can be larger (a typed
+         * buffer's layout counts 4 bytes per "texel"). A device copy past the
+         * end of the buffer surface made the host GPU fault (amdgpu reset,
+         * "context is guilty of a hard recovery").
+         */
+        if (hi > r->Info.Width)
+            hi = r->Info.Width;
+        if (lo >= hi)
+            return;
+        /*
+         * No GPU round trip: the written range goes through the upload ring,
+         * with a copy into the buffer queued after the draws that read the old
+         * contents (constant buffers too: no renaming, their bindings stay).
+         */
+        if (r->InRing) {
+            r->InRing = FALSE;
+            rebind_cb(d, r);
+            lo = 0;
+            hi = r->Info.Width;
+        }
+        {
+            UINT at = lo;
+            while (at < hi) {
+                UINT len = hi - at > SVU_UP_SIZE ? SVU_UP_SIZE : hi - at;
+                if (!upload_to(d, r, at, r->Shadow + at, len))
+                    break;
+                at += len;
+            }
+            if (at >= hi) {
+                InterlockedIncrement(&g_map_upload);
+                return;
+            }
+            lo = at;        /* upload ring unavailable: the rest the old way */
+        }
         ZeroMemory(&lk, sizeof(lk));
         lk.hAllocation = r->hAlloc;
         if (r->MappedType == D3D10_DDI_MAP_WRITE_NOOVERWRITE)
@@ -1264,13 +1352,7 @@ static void APIENTRY resource_unmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hR
             if (FAILED(SVU_TIMED(3, d->KT->pfnLockCb(d->hRTDevice.handle, &lk))))
                 return;
         }
-        for (i = 0; i < n; i++) {
-            UINT off = (UINT)((UCHAR *)pages[i] - r->Shadow);
-            UINT len = off + psize > r->Info.Size ? r->Info.Size - off : psize;
-            CopyMemory((UCHAR *)lk.pData + off, r->Shadow + off, len);
-            if (off < lo) lo = off;
-            if (off + len > hi) hi = off + len;
-        }
+        CopyMemory((UCHAR *)lk.pData + lo, r->Shadow + lo, hi - lo);
         ul.NumAllocations = 1;
         ul.phAllocations = &r->hAlloc;
         d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
@@ -1357,9 +1439,26 @@ static BOOL cb_update_ring(SVU_DEVICE *d, SVU_RESOURCE *r, const void *data)
     if (need == 0 || need > 64 * 1024 || d->CbRingFailed)
         return FALSE;
     if (d->CbAdvance || d->CbRingOff + need > SVU_CBRING_SIZE) {
+        UINT st, slot;
         d->CbCur = (d->CbCur + 1) % 8;
         d->CbRingOff = 0;
         d->CbAdvance = FALSE;
+        /*
+         * This chunk is about to be overwritten: constant buffers still bound
+         * to slices of it go back to their own buffers (which got a copy of
+         * every ring update, below). Without this a buffer written once and
+         * then used for many frames read whatever later went into its old
+         * slice (DWM: garbage constants, host GPU hang).
+         */
+        d->CbGen[d->CbCur]++;
+        for (st = 0; st < 3; st++)
+            for (slot = 0; slot < 16; slot++) {
+                SVU_RESOURCE *b = d->BoundCb[st][slot];
+                if (b && b->InRing && b->RingIdx == d->CbCur) {
+                    b->InRing = FALSE;
+                    rebind_cb(d, b);
+                }
+            }
     }
     ring = cb_ring(d, d->CbCur);
     if (ring == NULL)
@@ -1383,9 +1482,21 @@ static BOOL cb_update_ring(SVU_DEVICE *d, SVU_RESOURCE *r, const void *data)
     box.top = box.front = 0;
     box.bottom = box.back = 1;
     update_image(d, ring, 0, &box);
+    {
+        /* keep the buffer's own copy current too (rebinding to it later is then always right) */
+        SVGA3dCmdDXPredCopyRegion *c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY_REGION, sizeof(*c));
+        ref_sid(d, &c->dstSid, r, TRUE);
+        ref_sid(d, &c->srcSid, ring, FALSE);
+        c->box.x = 0;
+        c->box.srcx = d->CbRingOff;
+        c->box.w = size;
+        c->box.h = c->box.d = 1;
+    }
     r->InRing = TRUE;
     r->RingChunk = ring;
     r->RingOff = d->CbRingOff;
+    r->RingIdx = d->CbCur;
+    r->RingGen = d->CbGen[d->CbCur];
     d->CbRingOff += need;
     rebind_cb(d, r);
     return TRUE;
@@ -2162,6 +2273,8 @@ static void bind_cb(SVU_DEVICE *d, UINT type, UINT slot, SVU_RESOURCE *r)
     SVGA3dCmdDXSetSingleConstantBuffer *c = cmd(d, SVGA_3D_CMD_DX_SET_SINGLE_CONSTANT_BUFFER, sizeof(*c));
     c->slot = slot;
     c->type = type;
+    if (r && r->InRing && (r->RingChunk == NULL || r->RingGen != d->CbGen[r->RingIdx]))
+        r->InRing = FALSE;         /* its slice was reused since: the own buffer has the data */
     if (r && r->hAlloc && r->InRing && r->RingChunk) {
         ref_sid(d, &c->sid, r->RingChunk, FALSE);
         c->offsetInBytes = r->RingOff;
@@ -2928,7 +3041,7 @@ static HRESULT APIENTRY dxgi_blt(DXGI_DDI_ARG_BLT *p)
                 svu_log("DXGI Blt (present blt) %ux%u fmt %u -> %u,%u %ux%u fmt %u\n", src->Info.Width,
                         src->Info.Height, src->Info.SvgaFormat, p->DstLeft, p->DstTop, w, h, dst->Info.SvgaFormat);
         }
-        return S_OK;
+        goto done;
     }
     c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY_REGION, sizeof(*c));
     ref_sid(d, &c->dstSid, dst, TRUE);
@@ -2944,6 +3057,22 @@ static HRESULT APIENTRY dxgi_blt(DXGI_DDI_ARG_BLT *p)
         static LONG n;
         if (InterlockedIncrement(&n) <= 5)
             svu_log("DXGI Blt %ux%u -> %u,%u %ux%u\n", src->Info.Width, src->Info.Height, p->DstLeft, p->DstTop, w, h);
+    }
+done:
+    /*
+     * Present flag: DXGI's redirected present (windowed, DWM on) copies the
+     * back buffer into a surface shared with DWM. The runtime ties its present
+     * history token (what tells DWM about the new frame) to the driver's next
+     * command buffer submission: the driver must answer such a Blt with
+     * exactly one pfnRenderCb ("WDDM PresentHistory" logo test; "DXGI
+     * Presentation Path": the blt is atomic). Queued until a later flush, DWM
+     * would hear of the frame late or with another frame's work.
+     */
+    if (p->Flags.Present) {
+        static LONG n;
+        if (InterlockedIncrement(&n) <= 5)
+            svu_log("DXGI Blt with Present flag: submitting\n");
+        svu_flush_why(9, d);        /* not 8: no amortized processing inside the runtime's Blt */
     }
     return S_OK;
 }
