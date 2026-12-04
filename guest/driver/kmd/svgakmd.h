@@ -226,7 +226,8 @@ typedef struct _SVK_ADAPTER {
     ULONGLONG PrimaryAddress;    /* segment address of the visible primary */
     BOOLEAN PrimaryValid;
     BOOLEAN ScanoutIsD3D;        /* scan-out is a flipped D3D surface (DWM): refreshed at vsync */
-    volatile LONG ScreenDirty;   /* GPU work ran since the last screen refresh (vsync tick re-blits) */
+    volatile LONG ScreenDirty;   /* GPU work wrote the scan-out since the last refresh (vsync tick re-blits) */
+    volatile UINT DirtyFence;    /* ...in the DMA buffer with this fence: re-blit once it completed */
     ULONG VsyncTicks;
 
     /* Scheduler state */
@@ -335,7 +336,7 @@ NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
 void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
 NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
 void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
-void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
+BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
 NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg);
 void svk_gb_shutdown(SVK_ADAPTER *a);
 

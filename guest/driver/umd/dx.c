@@ -32,10 +32,36 @@ typedef struct _SVU_RESOURCE {
     UCHAR *DbgCopy;              /* dbg-srvdump: last constant buffer contents written */
     UINT InitNzSrc, InitNzMem;
     UINT RefGen, RefIdx;
+    struct _SVU_BUFHEAP *Heap;   /* suballocated: lives in this heap at HeapOff (no own allocation) */
+    UINT HeapOff;
     UINT Class;                  /* leak check: live-count class (svu_timing_report) */         /* ref_sid: its allocation-list slot in submission RefGen */   /* dbg-srvdump: nonzero bytes of subresource 0 in the initial data / after the copy */
 } SVU_RESOURCE;
+C_ASSERT(sizeof(SVU_RESOURCE) <= SVU_OBJECT_SIZE);
 
 #define SVU_CBRING_SIZE (128 * 1024)   /* per chunk */
+
+/*
+ * Buffer heap: Chupathingy keeps up to 16384 immutable vertex buffers (most
+ * under 4 KB) and vmvga has 32768 surface ids in all, so small immutable
+ * vertex/index buffers share 4 MB heap surfaces, 256-byte units handed out
+ * first-fit from a bitmap. Nothing on the CPU ever writes a heap: initial
+ * data goes into an upload ring chunk and a PRED_COPY_REGION puts it into
+ * the heap in stream order, so a freed range can be reused at once (the
+ * copy runs after every earlier draw that read the old buffer).
+ */
+#define SVU_HEAP_SIZE (4u << 20)
+#define SVU_HEAP_UNIT 256u
+#define SVU_HEAP_UNITS (SVU_HEAP_SIZE / SVU_HEAP_UNIT)
+#define SVU_SUBALLOC_MAX (64u * 1024)
+#define SVU_UP_SIZE (1u << 20)        /* upload ring chunk */
+typedef struct _SVU_BUFHEAP {
+    struct _SVU_RESOURCE *Res;
+    UINT32 Used[SVU_HEAP_UNITS / 32];
+    UINT FreeUnits;
+    UINT Live;
+} SVU_BUFHEAP;
+static volatile LONG g_sub_live, g_sub_fallback, g_heap_count;
+static volatile LONG g_amortized, g_destroys;
 
 static void rebind_cb(SVU_DEVICE *d, SVU_RESOURCE *r);
 static void update_image(SVU_DEVICE *d, SVU_RESOURCE *r, UINT sub, const D3D10_DDI_BOX *box);
@@ -189,9 +215,10 @@ static void svu_timing_report(void)
         if (g_cbn[i])
             len += wsprintfA(line + len, " %s %lu ms/%lu", g_cbt_name[i], (ULONG)(g_cbt[i] * 1000 / f.QuadPart),
                              (ULONG)g_cbn[i]);
-    len += wsprintfA(line + len, " live %ld (vbi %ld vb %ld ib %ld cb %ld tex %ld rt %ld stg %ld other %ld)", g_live_res,
+    len += wsprintfA(line + len, " live %ld (vbi %ld vb %ld ib %ld cb %ld tex %ld rt %ld stg %ld other %ld)"
+                     " sub %ld heaps %ld fallback %ld destroys %ld amortized %ld", g_live_res,
                      g_live_class[0], g_live_class[1], g_live_class[2], g_live_class[3], g_live_class[4],
-                     g_live_class[5], g_live_class[6], g_live_class[7]);
+                     g_live_class[5], g_live_class[6], g_live_class[7], g_sub_live, g_heap_count, g_sub_fallback, g_destroys, g_amortized);
     line[len++] = '\n';
     line[len] = 0;
     svu_log("%s", line);
@@ -217,6 +244,20 @@ static void svu_flush_why(int why, SVU_DEVICE *d)
                 n, g_flush_count[1], g_flush_count[2], g_flush_count[3], g_flush_count[4],
                 g_flush_count[5], g_flush_count[6], g_flush_count[7], g_flush_count[8]);
     svu_flush(d);
+    /*
+     * The D3D11 runtime defers destroying objects the app has released until
+     * the driver lets it do its "amortized processing" (it does so itself only
+     * in Flush). Without this call DestroyResource almost never came:
+     * Chupathingy's released vertex buffers piled up until all 32768 surface
+     * ids were used. After the present's and Flush's submissions (DDI
+     * boundaries), never nested (the runtime calls DestroyResource in it).
+     */
+    if ((why == 7 || why == 8) && !d->InAmortized && d->UM->pfnPerformAmortizedProcessingCb) {
+        d->InAmortized = TRUE;
+        d->UM->pfnPerformAmortizedProcessingCb(d->hRTCoreLayer);
+        d->InAmortized = FALSE;
+        InterlockedIncrement(&g_amortized);
+    }
 }
 
 /*
@@ -333,6 +374,8 @@ static void ref_sid(SVU_DEVICE *d, UINT32 *field, SVU_RESOURCE *r, BOOL write)
     *field = SVGA3D_INVALID_ID;
     if (r == NULL)
         return;
+    if (r->Heap)
+        r = r->Heap->Res;          /* suballocated: the heap's surface (callers add HeapOff) */
     /* the resource remembers its slot in this submission's allocation list
        instead of searching the list for every reference) */
     i = r->RefIdx;
@@ -552,6 +595,260 @@ static UINT total_size(const SVU_RESOURCE *r)
     return sub_layout(r, r->Mips * r->Layers, NULL, NULL, NULL, NULL);
 }
 
+/* a driver-internal buffer surface with its own allocation (heaps, upload ring) */
+static SVU_RESOURCE *plain_buffer(SVU_DEVICE *d, UINT size, UINT bind, UINT surfaceFlags)
+{
+    SVU_RESOURCE *r;
+    D3DDDICB_ALLOCATE al;
+    D3DDDI_ALLOCATIONINFO ai;
+    UINT bpp, rgba;
+    HRESULT hr;
+    r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
+    if (r == NULL)
+        return NULL;
+    r->Dimension = D3D10DDIRESOURCE_BUFFER;
+    r->Format = DXGI_FORMAT_UNKNOWN;
+    r->BindFlags = bind;
+    r->Mips = r->Layers = 1;
+    r->Bw = r->Bh = r->Bb = 1;
+    r->Info.Magic = SVK_ALLOC_MAGIC;
+    r->Info.Type = SVK_ALLOC_GENERIC;
+    r->Info.SvgaFormat = svga_format(DXGI_FORMAT_UNKNOWN, &bpp, &rgba);
+    r->Info.Bpp = 8;
+    r->Info.Width = size;
+    r->Info.Height = r->Info.Depth = r->Info.MipLevels = r->Info.ArraySize = 1;
+    r->Info.Pitch = r->Info.Size = size;
+    r->Info.SurfaceFlags = surfaceFlags;
+    ZeroMemory(&ai, sizeof(ai));
+    ai.pPrivateDriverData = &r->Info;
+    ai.PrivateDriverDataSize = sizeof(r->Info);
+    ZeroMemory(&al, sizeof(al));
+    al.NumAllocations = 1;
+    al.pAllocationInfo = &ai;
+    hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
+    if (FAILED(hr)) {
+        svu_log("internal buffer %u KB -> 0x%x\n", size / 1024, hr);
+        HeapFree(GetProcessHeap(), 0, r);
+        return NULL;
+    }
+    r->hAlloc = ai.hAllocation;
+    return r;
+}
+
+static void plain_buffer_free(SVU_DEVICE *d, SVU_RESOURCE *r)
+{
+    D3DDDICB_DEALLOCATE de;
+    ZeroMemory(&de, sizeof(de));
+    de.NumAllocations = 1;
+    de.HandleList = &r->hAlloc;
+    d->KT->pfnDeallocateCb(d->hRTDevice.handle, &de);
+    HeapFree(GetProcessHeap(), 0, r);
+}
+
+/* first run of k free units in a heap, or -1 */
+static int heap_find(const SVU_BUFHEAP *h, UINT k)
+{
+    UINT i = 0, run = 0;
+    if (h->FreeUnits < k)
+        return -1;
+    while (i < SVU_HEAP_UNITS) {
+        UINT32 w = h->Used[i >> 5];
+        if ((i & 31) == 0 && w == 0xFFFFFFFFu) {
+            run = 0;
+            i += 32;
+            continue;
+        }
+        if ((i & 31) == 0 && w == 0) {
+            run += 32;
+            i += 32;
+            if (run >= k)
+                return (int)(i - run);
+            continue;
+        }
+        if (w & (1u << (i & 31)))
+            run = 0;
+        else if (++run >= k)
+            return (int)(i + 1 - run);
+        i++;
+    }
+    return -1;
+}
+
+static void heap_mark(SVU_BUFHEAP *h, UINT first, UINT k, BOOL used)
+{
+    UINT i;
+    for (i = first; i < first + k; i++) {
+        if (used)
+            h->Used[i >> 5] |= 1u << (i & 31);
+        else
+            h->Used[i >> 5] &= ~(1u << (i & 31));
+    }
+    if (used) {
+        h->FreeUnits -= k;
+        h->Live++;
+    } else {
+        h->FreeUnits += k;
+        h->Live--;
+    }
+}
+
+/* a range of `size` bytes in some heap (a new heap when none has room) */
+static SVU_BUFHEAP *heap_alloc(SVU_DEVICE *d, UINT size, UINT *off)
+{
+    UINT k = (size + SVU_HEAP_UNIT - 1) / SVU_HEAP_UNIT, i;
+    SVU_BUFHEAP *h;
+    int at;
+    if (d->BufHeapCur < d->BufHeaps && (at = heap_find(d->BufHeap[d->BufHeapCur], k)) >= 0) {
+        h = d->BufHeap[d->BufHeapCur];
+    } else {
+        h = NULL;
+        at = -1;
+        for (i = 0; i < d->BufHeaps; i++) {
+            if ((at = heap_find(d->BufHeap[i], k)) >= 0) {
+                h = d->BufHeap[i];
+                d->BufHeapCur = i;
+                break;
+            }
+        }
+        if (h == NULL) {
+            if (d->BufHeaps >= ARRAYSIZE(d->BufHeap))
+                return NULL;
+            h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h));
+            if (h == NULL)
+                return NULL;
+            h->Res = plain_buffer(d, SVU_HEAP_SIZE, D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER,
+                                  SVGA3D_SURFACE_BIND_VERTEX_BUFFER | SVGA3D_SURFACE_BIND_INDEX_BUFFER);
+            if (h->Res == NULL) {
+                HeapFree(GetProcessHeap(), 0, h);
+                return NULL;
+            }
+            h->FreeUnits = SVU_HEAP_UNITS;
+            d->BufHeapCur = d->BufHeaps;
+            d->BufHeap[d->BufHeaps++] = h;
+            InterlockedIncrement(&g_heap_count);
+            if (d->BufHeaps <= 4 || d->BufHeaps % 16 == 0)
+                svu_log("buffer heap %u (%u MB)\n", d->BufHeaps, SVU_HEAP_SIZE >> 20);
+            at = 0;
+        }
+    }
+    heap_mark(h, (UINT)at, k, TRUE);
+    *off = (UINT)at * SVU_HEAP_UNIT;
+    return h;
+}
+
+/*
+ * Copy `size` bytes to (dst, dstOff) through the upload ring: 4 chunks of
+ * 1 MB used in turn. A chunk is locked without IgnoreSync, so VidMm waits for
+ * submitted work that still reads it; one used by commands not yet
+ * submitted is flushed first.
+ */
+static BOOL upload_to(SVU_DEVICE *d, SVU_RESOURCE *dst, UINT dstOff, const void *data, UINT size)
+{
+    UINT need = (size + 255) & ~255u, cur;
+    SVU_RESOURCE *up;
+    D3DDDICB_LOCK lk;
+    D3DDDICB_UNLOCK ul;
+    D3D10_DDI_BOX box;
+    SVGA3dCmdDXPredCopyRegion *c;
+    HRESULT hr;
+    if (d->UpFailed || need > SVU_UP_SIZE)
+        return FALSE;
+    if (d->UpOff + need > SVU_UP_SIZE) {
+        d->UpCur = (d->UpCur + 1) % 4;
+        d->UpOff = 0;
+        if (d->UpChunk[d->UpCur] && d->UpGen[d->UpCur] == d->AllocGen)
+            svu_flush_why(5, d);
+    }
+    cur = d->UpCur;
+    if (d->UpChunk[cur] == NULL) {
+        d->UpChunk[cur] = plain_buffer(d, SVU_UP_SIZE, D3D10_DDI_BIND_VERTEX_BUFFER,
+                                       SVGA3D_SURFACE_BIND_VERTEX_BUFFER);
+        if (d->UpChunk[cur] == NULL) {
+            d->UpFailed = TRUE;
+            return FALSE;
+        }
+    }
+    up = d->UpChunk[cur];
+    ZeroMemory(&lk, sizeof(lk));
+    lk.hAllocation = up->hAlloc;
+    lk.Flags.WriteOnly = 1;
+    hr = SVU_TIMED(1, d->KT->pfnLockCb(d->hRTDevice.handle, &lk));
+    if (FAILED(hr)) {
+        SVU_LOG_FEW(5, "upload ring: lock failed 0x%x\n", hr);
+        return FALSE;
+    }
+    CopyMemory((UCHAR *)lk.pData + d->UpOff, data, size);
+    ul.NumAllocations = 1;
+    ul.phAllocations = &up->hAlloc;
+    d->KT->pfnUnlockCb(d->hRTDevice.handle, &ul);
+    box.left = d->UpOff;
+    box.right = d->UpOff + size;
+    box.top = box.front = 0;
+    box.bottom = box.back = 1;
+    update_image(d, up, 0, &box);
+    c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY_REGION, sizeof(*c));
+    ref_sid(d, &c->dstSid, dst, TRUE);
+    ref_sid(d, &c->srcSid, up, FALSE);
+    c->dstSubResource = 0;
+    c->srcSubResource = 0;
+    c->box.x = dstOff;
+    c->box.srcx = d->UpOff;
+    c->box.w = size;
+    c->box.h = c->box.d = 1;
+    d->UpGen[cur] = d->AllocGen;     /* after cmd(), which may have flushed */
+    d->UpOff += need;
+    return TRUE;
+}
+
+/* place a small immutable VB/IB in a heap; FALSE: make it the normal way */
+static BOOL create_suballocated(SVU_DEVICE *d, SVU_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE *a)
+{
+    SVU_BUFHEAP *h;
+    UINT off, size = r->Info.Size;
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = !dbg_flag("nosuballoc");
+        svu_log("buffer suballocation %s\n", enabled ? "on" : "off (dbg-nosuballoc)");
+    }
+    if (!enabled || a->ResourceDimension != D3D10DDIRESOURCE_BUFFER || a->Usage != D3D10_DDI_USAGE_IMMUTABLE ||
+        a->MiscFlags != 0 || size == 0 || size > SVU_SUBALLOC_MAX || a->pInitialDataUP == NULL ||
+        a->pInitialDataUP[0].pSysMem == NULL ||
+        (a->BindFlags & ~(D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER)) != 0)
+        return FALSE;
+    h = heap_alloc(d, size, &off);
+    if (h == NULL) {
+        InterlockedIncrement(&g_sub_fallback);
+        return FALSE;
+    }
+    if (!upload_to(d, h->Res, off, a->pInitialDataUP[0].pSysMem, size)) {
+        heap_mark(h, off / SVU_HEAP_UNIT, (size + SVU_HEAP_UNIT - 1) / SVU_HEAP_UNIT, FALSE);
+        InterlockedIncrement(&g_sub_fallback);
+        return FALSE;
+    }
+    r->Heap = h;
+    r->HeapOff = off;
+    InterlockedIncrement(&g_sub_live);
+    return TRUE;
+}
+
+static void heaps_free(SVU_DEVICE *d)
+{
+    UINT i;
+    for (i = 0; i < d->BufHeaps; i++) {
+        SVU_BUFHEAP *h = d->BufHeap[i];
+        plain_buffer_free(d, h->Res);
+        HeapFree(GetProcessHeap(), 0, h);
+        d->BufHeap[i] = NULL;
+        InterlockedDecrement(&g_heap_count);
+    }
+    d->BufHeaps = 0;
+    for (i = 0; i < 4; i++) {
+        if (d->UpChunk[i])
+            plain_buffer_free(d, d->UpChunk[i]);
+        d->UpChunk[i] = NULL;
+    }
+}
+
 static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CREATERESOURCE *a,
                                      D3D10DDI_HRESOURCE hRes, D3D10DDI_HRTRESOURCE hRT)
 {
@@ -636,6 +933,8 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
                     a->pPrimaryDesc->VidPnSourceId, a->pPrimaryDesc->Flags, a->pPrimaryDesc->ModeDesc.Width,
                     a->pPrimaryDesc->ModeDesc.Height, a->pPrimaryDesc->ModeDesc.Format, a->MiscFlags,
                     a->BindFlags);
+    if (create_suballocated(d, r, a))
+        return;
     hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
     {
         static LONG n;
@@ -717,6 +1016,14 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     SVU_RESOURCE *r = RES(hRes);
     D3DDDICB_DEALLOCATE de;
     UINT st, slot;
+    InterlockedIncrement(&g_destroys);
+    if (r->Heap) {
+        /* later uses of the range come after this buffer's draws in the stream */
+        heap_mark(r->Heap, r->HeapOff / SVU_HEAP_UNIT, (r->Info.Size + SVU_HEAP_UNIT - 1) / SVU_HEAP_UNIT, FALSE);
+        r->Heap = NULL;
+        InterlockedDecrement(&g_sub_live);
+        return;
+    }
     svu_flush_why(2, d);
     for (st = 0; st < 3; st++)
         for (slot = 0; slot < 16; slot++)
@@ -741,10 +1048,20 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     r->hAlloc = 0;
 }
 
+static void APIENTRY resource_copy_region(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hDst, UINT dstSub,
+                                          UINT dx, UINT dy, UINT dz, D3D10DDI_HRESOURCE hSrc, UINT srcSub,
+                                          const D3D10_DDI_BOX *box);
+
 static void APIENTRY resource_copy(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hDst, D3D10DDI_HRESOURCE hSrc)
 {
     SVU_DEVICE *d = DEV(hDev);
-    SVGA3dCmdDXPredCopy *c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY, sizeof(*c));
+    SVGA3dCmdDXPredCopy *c;
+    if (RES(hDst)->Heap || RES(hSrc)->Heap) {
+        /* a suballocated buffer is a range of its heap */
+        resource_copy_region(hDev, hDst, 0, 0, 0, 0, hSrc, 0, NULL);
+        return;
+    }
+    c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY, sizeof(*c));
     ref_sid(d, &c->dstSid, RES(hDst), TRUE);
     ref_sid(d, &c->srcSid, RES(hSrc), FALSE);
 }
@@ -1067,17 +1384,18 @@ static void APIENTRY resource_copy_region(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOU
     ref_sid(d, &c->srcSid, src, FALSE);
     c->dstSubResource = dstSub;
     c->srcSubResource = srcSub;
-    c->box.x = dx;
+    c->box.x = dx + (RES(hDst)->Heap ? RES(hDst)->HeapOff : 0);
     c->box.y = dy;
     c->box.z = dz;
     if (box) {
-        c->box.srcx = box->left;
+        c->box.srcx = box->left + (src->Heap ? src->HeapOff : 0);
         c->box.srcy = box->top;
         c->box.srcz = box->front;
         c->box.w = box->right - box->left;
         c->box.h = box->bottom - box->top;
         c->box.d = box->back - box->front;
     } else {
+        c->box.srcx = src->Heap ? src->HeapOff : 0;
         c->box.w = mip_dim(src->Info.Width, mip);
         c->box.h = mip_dim(src->Info.Height, mip);
         c->box.d = src->Dimension == D3D10DDIRESOURCE_TEXTURE3D ? mip_dim(src->Info.Depth, mip) : 1;
@@ -1838,9 +2156,9 @@ static void APIENTRY ia_set_vertex_buffers(D3D10DDI_HDEVICE hDev, UINT start, UI
     c->startBuffer = start;
     for (i = 0; i < n; i++) {
         SVU_RESOURCE *r = bufs[i].pDrvPrivate;
-        ref_sid(d, &vb[i].sid, r && r->hAlloc ? r : NULL, FALSE);
+        ref_sid(d, &vb[i].sid, r && (r->hAlloc || r->Heap) ? r : NULL, FALSE);
         vb[i].stride = strides[i];
-        vb[i].offset = offsets[i];
+        vb[i].offset = offsets[i] + (r && r->Heap ? r->HeapOff : 0);
     }
 }
 
@@ -1850,9 +2168,9 @@ static void APIENTRY ia_set_index_buffer(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOUR
     SVU_RESOURCE *r = hBuf.pDrvPrivate;
     UINT bpp, rgba;
     SVGA3dCmdDXSetIndexBuffer *c = cmd(d, SVGA_3D_CMD_DX_SET_INDEX_BUFFER, sizeof(*c));
-    ref_sid(d, &c->sid, r && r->hAlloc ? r : NULL, FALSE);
+    ref_sid(d, &c->sid, r && (r->hAlloc || r->Heap) ? r : NULL, FALSE);
     c->format = r ? svga_format(fmt, &bpp, &rgba) : SVGA3D_R16_UINT;
-    c->offset = offset;
+    c->offset = offset + (r && r->Heap ? r->HeapOff : 0);
 }
 
 static void APIENTRY set_scissor_rects(D3D10DDI_HDEVICE hDev, UINT n, UINT clear, const D3D10_DDI_RECT *rc)
@@ -2444,6 +2762,7 @@ void svu_device_fini(SVU_DEVICE *d)
 {
     UINT i;
     svu_flush(d);
+    heaps_free(d);
     for (i = 0; i < 8; i++) {
         SVU_RESOURCE *ring = d->CbChunk[i];
         D3DDDICB_DEALLOCATE de;

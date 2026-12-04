@@ -431,12 +431,15 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
      * vmvga shows VRAM only on an explicit blit. On Windows 11 the desktop
      * reaches the scanned-out VRAM without a present blt we could hook (DWM's
      * surfaces are read back into it), so at most 30 times a second re-blit the
-     * whole screen when GPU work ran since the last refresh, and always while
+     * whole screen when a finished DX stream touched the scan-out memory
+     * (svk_execute_dx), and always while
      * the scan-out is a flipped D3D surface. Windows 7 presents through our
      * present blt (which updates the screen itself): no re-blit there.
      */
     if (a->ScreenDefined && g_svk_win8_or_later && (++a->VsyncTicks & 1) == 0 &&
-        (a->ScanoutIsD3D || InterlockedExchange(&a->ScreenDirty, 0)))
+        (a->ScanoutIsD3D ||
+         (a->ScreenDirty && (LONG)(a->LastCompletedFence - a->DirtyFence) >= 0 &&
+          InterlockedExchange(&a->ScreenDirty, 0))))
         svk_update_rect(a, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
     if (!a->VsyncOn)
         return;

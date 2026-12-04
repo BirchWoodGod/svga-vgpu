@@ -57,6 +57,16 @@ typedef struct _SVU_DEVICE {
     UINT CurShader[3];           /* VS, PS, GS shader ids */
     void *White[3];              /* SVU_VIEW: white 2D, cube, 3D textures (dbg-white) */
     void *Views;                 /* live SVU_VIEWs (dx.c): redefined when resources rotate */
+    /* small immutable vertex/index buffers live in shared 4 MB heaps (dx.c,
+       buffer heap): one surface id per heap instead of one per buffer */
+    void *BufHeap[256];          /* SVU_BUFHEAP */
+    UINT BufHeaps, BufHeapCur;
+    /* their initial data goes through this upload ring, then a GPU copy */
+    void *UpChunk[4];            /* SVU_RESOURCE, 1 MB each */
+    UINT UpGen[4];               /* AllocGen when last written (unsubmitted use) */
+    UINT UpCur, UpOff;
+    BOOL UpFailed;
+    BOOL InAmortized;            /* inside pfnPerformAmortizedProcessingCb */
 } SVU_DEVICE;
 
 void svu_log(const char *fmt, ...);

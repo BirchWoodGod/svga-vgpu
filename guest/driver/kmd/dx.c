@@ -385,7 +385,8 @@ static void upload_shader(SVK_ADAPTER *a, SVK_CONTEXT *ctx, const SVK_UCMD_SHADE
     /* the shader memory and MOB go with the context (svk_dx_destroy_context) */
 }
 
-void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
+/* returns whether the stream references memory of the scanned-out primary */
+BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
 {
     SVK_CONTEXT *ctx = h->Context;
     const SVK_DXREF *refs = (const SVK_DXREF *)(h + 1);
@@ -395,11 +396,17 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
     ULONG i, off, start;
     NTSTATUS st;
 
+    BOOLEAN scanout = FALSE;
+    ULONGLONG pBeg = a->PrimaryAddress, pEnd = pBeg + (ULONGLONG)a->CurPitch * a->CurHeight;
+
     if (ctx == NULL || ctx->Cid == SVGA3D_INVALID_ID)
-        return;
+        return FALSE;
 
     /* 1. surfaces at their current addresses */
     for (i = 0; i < h->NumRefs; i++) {
+        if (a->PrimaryValid && refs[i].Alloc && refs[i].Address &&
+            refs[i].Address < pEnd && refs[i].Address + refs[i].Alloc->Info.Size > pBeg)
+            scanout = TRUE;
         if (refs[i].Alloc && refs[i].Alloc->Info.Type == SVK_ALLOC_GENERIC)
             bind_surface(&c, refs[i].Alloc, refs[i].Address);
         if (c.Used > c.Cap - 128)
@@ -435,4 +442,5 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
                           err + sizeof(*bad) <= h->CmdBytes - start ? bad->id : 0);
         }
     }
+    return scanout;
 }
