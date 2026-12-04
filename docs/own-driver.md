@@ -496,6 +496,50 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     acrylic background isn't drawn (icons are), the source stays "invisible" in dxgkrnl's view,
     and the screen refresh is a full-screen re-blit (fine at 1024x768, wasteful later).
 
+### Branches merged; surface ids; screen refresh (2026-12-03 evening, `own-driver-d3d11`)
+
+46. **Merge.** `own-driver-d3d10` (Windows 11 desktop) is merged into `own-driver-d3d11`; its
+    findings 27-34 are 38-45 above. KMD conflicts were none, but two of its changes run on
+    Windows 7 too: the vsync timer now stays on once started (cheap), and the dirty-screen
+    re-blit, which Windows 7 doesn't need (its present blt updates the screen), so that one is
+    gated to Windows 8+ like the kernel-mode command buffer cap. Retest on Windows 7: d3d11test
+    readback exact (~27 frames/s), Chupathingy a10 runs.
+47. **Finding 36's cause: deferred destruction.** The D3D11 runtime doesn't call
+    `DestroyResource` when the app releases an object; it queues it and destroys queued objects
+    only when the driver calls `pfnPerformAmortizedProcessingCb` (core-layer callbacks) or in
+    the Flush DDI. Our UMD submits on its own, so the queue was only drained by the app's rare
+    Flush: Chupathingy releases ~400 vertex buffers a second (its vertex cache re-converts
+    ranges the game rewrites) and live buffers grew past 78,000 in 4 minutes. The UMD now calls
+    the callback after the present's and Flush's submissions (DDI boundaries, never nested:
+    the runtime calls DestroyResource from inside it). a10: live resources stay ~840 for 5
+    minutes (~100,000 destroys), no device-lost.
+48. **Buffer heap (UMD suballocation).** Immutable vertex/index buffers up to 64 KB (86% of
+    Chupathingy's) live in shared 4 MB buffer surfaces: 256-byte units, first fit from a
+    bitmap. The heaps are never written by the CPU: initial data goes into a 4 x 1 MB upload
+    ring (locked without IgnoreSync, a chunk used by unsubmitted commands is flushed first) and
+    a `PRED_COPY_REGION` puts it into the heap, so a freed range can be reused at once (the
+    copy runs after every earlier draw that read it). Vertex/index bindings and copies add the
+    buffer's offset; `ref_sid` maps a suballocated resource to its heap. a10 uses 8 heaps for
+    ~800 buffers (one surface id each instead of one per buffer). Switch: `dbg-nosuballoc`.
+49. **Screen refresh on Windows 11.** A DX stream marks the screen dirty only when one of its
+    allocations overlaps the scanned-out primary's memory, and the vsync tick re-blits only
+    once that buffer's fence has completed (the readback has landed); before, every DX
+    stream of any app caused a full-screen re-blit at 30 Hz, possibly before its readback ran.
+
+50. **Retest after the merge (6072a71, host load average ~100-120 from other jobs, so fps are low
+    and noisy).** Windows 7: d3d11test readback exact, 532-579 frames in 20 s; a10 ran 330 s with
+    no device-lost (live resources flat at ~840; the scripted keys can't leave the cryo room,
+    which wants the mouse), 11.7 fps average under that load. **Blood Gulch** (Windows 7): the
+    game's system-link test (`HALO_NETWORK_TEST=host:bloodgulch`) needs a network interface and
+    a second machine before the lobby starts. The run gives the VM a QEMU user-mode NIC with
+    `restrict=on` (no route out), turns Windows Firewall off from the startup script (no prompt)
+    and starts a second copy 40 s later that joins over loopback (`vm/chupa-run2.sh`, `JOINER=1`).
+    Both copies render Blood Gulch textured on our driver at the same time (screenshot kept locally, not in the repo: game content): host 37.3 fps (median
+    26 ms), joiner 40.8 fps over 109 s. Windows 11: desktop with DWM and d3d11test in a window
+    (readback exact, 1254 frames in 20 s, was ~50 fps); the session-0 d3d11test run now fails with
+    0x887a0022 before the UMD is loaded (it passed in job 426; not chased). Taskbar acrylic still
+    missing (DWM logs no failing call; suspects: the backdrop copy/SRV of a rotated back buffer).
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,
