@@ -583,6 +583,78 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     copy per shown flip (a full 1024x768 blit at most 30 times a second) is not measurable
     against the load noise.
 
+### Session 0, device-side present blts, DWM rate, formats (2026-12-04, `own-driver-d3d11`)
+
+54. **Session-0 d3d11test 0x887a0022: Windows behaviour, not the driver.** A probe
+    (`guest/d3dtest/swapprobe.c`, 30 attempts a second apart from a session-0 job) showed the state
+    is fixed per boot: in failing boots session 0 has *no display device at all*
+    (`EnumDisplayDevicesW` returns nothing), `IDXGIAdapter::EnumOutputs(0)` returns
+    `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`, and every window swap chain (blt and flip model) fails
+    the same way; device creation itself always works (the UMD log shows CreateDevice, then
+    DestroyDevice without a back buffer: the earlier note "before our UMD loads" was wrong).
+    Microsoft documents exactly this: "If you call this API in a Session 0 process, it returns
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE" (IDXGIAdapter::EnumOutputs). The boots where session 0
+    *did* see `\\.\DISPLAY1` are the exception: our adapter starts at about the time smss creates
+    sessions 0 and 1 (StartDevice 33.8 s, session-0 csrss 33.4 s, session-1 csrss 33.9 s in one
+    boot), and session 0 sometimes picks up the display. In dxgi.dll the HRESULT also comes from
+    `NTStatusToHResult` for STATUS_NOT_SUPPORTED, which sent us looking at our KMD first; nothing
+    there differed between good and bad boots. Tried and dropped: making the adapter start earlier
+    with the service's Start = 0 (boot) or 1 (system): DxgkInitialize runs but AddDevice never
+    comes (boot stalls, or Code 31), so the INF keeps Start = 3. **Fix (test):** `d3d11test off`
+    renders into a render-target texture with D3D11CreateDevice and no window or swap chain
+    (what a service can do in session 0); the session-0 job uses it and runs the window version
+    only for information. Result: see finding 58.
+55. **Present blts on the device (Windows 8+).** Windows 11 gives a windowed blt-model swap chain
+    a 32-bit *staging* standard allocation as the present destination (DWM reads it on the CPU).
+    Until now the UMD copied the back buffer into a shadow, read it back into guest memory, and
+    the KMD's Present copied shadow -> staging on the CPU, after `svk_cb_drain` waited for the
+    device to go idle: with d3d11test at ~100 presents a second the KMD spent 70-75 % of its time
+    in those waits (1.4-1.5 s per 2 s, ~95 waits/s), at DPC level. Now (UMD on Windows 8+, no
+    destination resource): the UMD passes the back buffer itself; the KMD gives the staging
+    allocation a B8G8R8A8 render-target surface over its own VRAM the first time
+    (`proxy_surface`, destroyed with the allocation) and queues `DX_PRESENTBLT` (format
+    conversion R8G8B8A8 -> B8G8R8A8) plus `READBACK_GB_IMAGE_PARTIAL` of the dirty box behind the
+    app's rendering: no wait, no CPU copy. Present blts into a guest-backed surface do the same
+    without the readback. Swap chain buffers (bind PRESENT) now also get the shader-resource bind
+    so PRESENTBLT can sample them. Windows 7 (destination = GDI primary) keeps the CPU path. KMD
+    waits fell to 15-25 % (they are paging and other syncs now); the window shows the right
+    picture (red with a green triangle, `docs/own-driver-win11-d3d11test-deviceblt.jpg`).
+56. **DWM composes ~8 times a second while a blt-model window presents (open, not ours).**
+    Measured with the KMD's 2-second screen statistics (flips queued/shown, vsync notifications,
+    presents): vsync notifications run at ~60/s (one per 16 ms timer tick, `ControlInterrupt`
+    turns them on once and never off), DWM flips 50-60 times a second during its own animations
+    (logon, Start menu), but only 7-10 times a second while d3d11test presents ~100 times a second
+    into the staging surface, and DWM updates the window's texture only ~3-4 times a second
+    (`lock-update` in the UMD timing). Removing the KMD waits (finding 55) and showing every
+    flip on every tick did not change that rate, and DWM spends no time in our UMD (every callback
+    0 ms), so the limit is in Windows' legacy redirection of blt presents for a WDDM 1.1 driver
+    (dxgkrnl -> staging -> win32k -> DWM), not in our vsync, fences or the flip copy. Getting
+    DXGI to hand DWM the back buffer directly (redirected/flip presents, WDDM 1.2+) is the next
+    step for this. The flip copy itself now runs on every vsync tick (was every second tick):
+    DWM's own frames reach the screen at up to ~60/s (shown 40-50/s at host load 200+).
+57. **Formats of flips and DXGI Blt.** Full-screen DXGI keeps the app's R8G8B8A8 back buffer and,
+    before each flip, Blts it into a B8G8R8A8 primary it creates in the display mode's format
+    (seen with `d3d11test fs`). `dxgi_blt` did that with `PRED_COPY_REGION`, which can't convert
+    between format groups; it now uses `DX_PRESENTBLT` whenever formats or sizes differ (also
+    stretches, linear filter). Flips themselves: `SVK_UCMD_FLIP` is only sent for primaries
+    (created with `pPrimaryDesc`): a windowed flip-model swap chain's screen-sized buffer would
+    otherwise have replaced DWM's picture; a primary in any other layout than BGRX/BGRA
+    (R8G8B8A8, 10-bit, FP16) is converted with `DX_PRESENTBLT` into a per-buffer B8G8R8A8 copy
+    that is read back and shown instead. Also fixed: the UMD never freed its present shadow
+    allocations (one leaked per swap chain buffer).
+58. **Mode changes.** After `SetVidPnSourceAddress` for a new mode the KMD showed the GDI primary,
+    which on Windows 8+ holds an old picture (DWM owns the source). Once DWM's flips have been
+    seen, the screen now waits up to ~1 s for DWM's next flip and only then falls back to the
+    primary (DWM gone). `modetest` (800x600 and back, from the job) shows the right desktop in
+    both modes; a screenshot taken in the gap is black instead of the old desktop.
+    **Numbers** (Windows 11, 9 boots, host load average 180-370 from other agents' game runs, so
+    all fps are low): the session-0 offscreen run passed with an exact readback in all 7 boots that
+    reached the job (2 boots didn't get that far in 240 s under that load); the session-0 window
+    swap chain passed in 1 of them. Windowed d3d11test 1454-1838 frames in 20 s (1826-2103 at load
+    15-30 before), full screen 961-1690. Desktop, taskbar and Start menu right in every boot, no
+    DWM dump. Windows 7 Blood Gulch (host, joiner running): 38.8 fps, median 22 ms over 56.5 s at
+    load 217-281 (40.1 at load 6-28 before).
+
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler
 and their Set*; stage Set* calls; CreateResource (back buffer), CreateRenderTargetView,
