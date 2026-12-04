@@ -619,7 +619,8 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     so PRESENTBLT can sample them. Windows 7 (destination = GDI primary) keeps the CPU path. KMD
     waits fell to 15-25 % (they are paging and other syncs now); the window shows the right
     picture (red with a green triangle, `docs/own-driver-win11-d3d11test-deviceblt.jpg`).
-56. **DWM composes ~8 times a second while a blt-model window presents (open, not ours).**
+56. **DWM composes ~8 times a second while a blt-model window presents** (conclusion below wrong, it *was*
+    ours: our Map waits made each DWM frame slow, and the "0 ms" timings were a measuring bug; findings 63-66).
     Measured with the KMD's 2-second screen statistics (flips queued/shown, vsync notifications,
     presents): vsync notifications run at ~60/s (one per 16 ms timer tick, `ControlInterrupt`
     turns them on once and never off), DWM flips 50-60 times a second during its own animations
@@ -712,7 +713,7 @@ capped at 60 (`cap`), flip model (`flip`), full screen; uptime markers in the jo
     missing (only 14 RenderKm operations in a whole boot: GDI's drawing for those windows goes some other
     way). Kept in the tree, gated off. Tried also: `DriverSupportsCddDwmInterop` instead of GDI acceleration
     (`-DSVK_CDD_INTEROP`): no GDI surfaces asked for, presents still to staging, DWM 9/s.
-62. **What limits DWM is not the GPU or the redirection.** Same boot, WDDM 1.2, load 220-330:
+62. **What limits DWM is not the GPU or the redirection** (right; it was DWM's own frame time, finding 64). Same boot, WDDM 1.2, load 220-330:
     blt model unpaced (app 55 fps) DWM 3.3/s; blt with `vsync` (app 15 fps) 7.3/s; blt capped (app 40 fps)
     2.8/s; **flip model (app 14 fps) 13.3/s, i.e. DWM composes every frame the app hands it**; earlier boots
     the same (baseline WDDM 1.1: blt app 110/s DWM 8/s, flip app 34/s DWM 27-31/s; GDI textures: app 244/s
@@ -724,6 +725,97 @@ capped at 60 (`cap`), flip model (`flip`), full screen; uptime markers in the jo
     DWM directly** and are shown at the app's rate, bounded by the emulated vblank (22-48/s under this load).
     Windows 7 is unaffected: Blood Gulch (host + joiner in the VM, Win11 VM running alongside, load 146-224)
     host 27.6 fps, joiner 39.4 fps over ~45 s, KMD on the WDDM 1.1 interface.
+
+### What really limited DWM: the UMD's map waits (2026-12-04 evening, `own-driver-d3d11`)
+
+Host load average 290-360 the whole evening (other agents' game runs). Method new this session: ETW in the
+guest (job `w11/jobs/tpl-etw`: `logman` with Microsoft-Windows-DxgKrnl, -Win32k and -Dwm-Core while a
+d3d11test window runs, `tracerpt` to CSV in the guest, `w11/tools/etwframes.py` / `etwtl.py` on the host).
+
+63. **No "present history" notification was missing.** What Microsoft documents: in windowed mode with DWM,
+    DXGI either Blts the back buffer into a surface shared with DWM (`BltDXGI` with `DXGI_DDI_ARG_BLT_FLAGS.Present`,
+    "DXGI Presentation Path"; the runtime ties its present history token to the driver's next command
+    buffer, so the UMD must answer that Blt with exactly one `pfnRenderCb`: the WLK "WDDM PresentHistory"
+    test), or presents through dxgkrnl, which turns it into a `DxgkDdiPresent` blt into the window's
+    redirection surface. The public WDK (10.0.26100 `d3dkmddi.h`) has **no** present-history interrupt, no
+    `PresentHistoryTokenCompleted` DDI and no token in `DXGKARG_PRESENT`; `DXGK_PRESENTFLAGS.RedirectedFlip`
+    is WDDM 2.0 only, `DXGK_SUBMITCOMMANDFLAGS.RedirectedPresent` is informational. Tokens are dxgkrnl's
+    own (`D3DKMT_PRESENTHISTORYTOKEN`, read by DWM with `D3DKMTGetPresentHistory`) and complete when the
+    present's DMA buffer completes (our DMA_COMPLETED). The trace confirms it: d3d11test's presents are
+    model `D3DKMT_PM_REDIRECTED_BLT` with flags `Blt|RedirectedBlt` (DxgKrnl Present_Info), every one gets a
+    PresentHistoryDetailed_Start and is handed to DWM 1-3 ms later (PresentHistory_Info from DWM's
+    `DxgkGetPresentHistory`), ~61 a second for the capped app. The `pfnBlt` Present path is now honoured
+    anyway (one submission per such Blt, without amortized processing inside the runtime's call).
+64. **DWM's own frames took 50-640 ms.** Per DWM frame (Dwm-Core frame events) the trace shows ~53 render
+    submissions from DWM's composition thread, each preceded by allocation locks that block
+    (`VIDMM_BEGINCPUACCESS_WAIT`, `DXGK_BLOCK_THREAD_WAIT_ON_DMA_REFERENCE`): 27 frames in 6 s with the blt
+    window, 43 with the flip window, the same ~53 submissions either way. Our UMD log for DWM: 13001 of 16000
+    submissions were "map" flushes. Cause: `Map(WRITE_DISCARD/NO_OVERWRITE)` of a dynamic buffer flushed the
+    command buffer and locked the allocation, i.e. waited for the device to finish everything queued, once per
+    map; DWM (D2D) maps small dynamic vertex/constant buffers dozens of times a frame. Only buffers of 256 KB
+    and up had a shadow. Finding 56's "DWM spends 0 ms in our UMD" was a measuring bug: `SVU_TIMED` took the
+    start time as a function argument after the timed call (unspecified order; clang evaluated the call
+    first), so every callback timing read 0 ms. Fixed (comma operator).
+65. **Fix: every dynamic buffer maps a write-watched system-memory shadow**; Unmap sends the written pages
+    through the upload ring (`upload_to`, a 1 MB chunk + `PRED_COPY_REGION` into the buffer in stream order),
+    so neither Map nor Unmap waits for the device. The upload ring moves to its next chunk after every
+    submission (8 chunks), so its lock only waits for work 8 submissions back. Two bugs were found on the way
+    by **host GPU hangs** (radv: "context is lost. This context is guilty of a hard recovery", the
+    guest then logs "cb N: no completion"; twice, both in the Windows 11 desktop start-up, never on Windows 7;
+    which of the two caused them is not proven; both are fixed and the three Windows 11 boots after that ran clean):
+    - the old shadow code used a `static` page list for `GetWriteWatch`; harmless while only big buffers had
+      shadows, but DWM maps from several threads, so ranges raced into garbage and the device copied past a
+      buffer's end. Now per call; the written range is clamped to the buffer's bytes (`Info.Width`; `Info.Size`
+      of a typed buffer is 4x larger) and `upload_to` refuses any copy past the end of its destination.
+    - **the constant-buffer ring reused slices that were still bound** (an older bug): a buffer
+      updated once went into a ring slice and stayed bound to it; 8 submissions later the slice was
+      overwritten by other data, and draws read that. Chupathingy updates its buffers every frame, so it never
+      showed; DWM's per-visual constants don't change. Now each ring update also copies the data into the
+      buffer itself, a chunk's generation is bumped when it is reused, bound buffers in it are rebound to their
+      own copy, and `bind_cb` never binds a stale slice. Dynamic constant buffers don't use the ring at all
+      (upload copy into the buffer, bindings unchanged).
+66. **Result** (Windows 11, WDDM 1.2, job `tpl-etw`, host load 310-375; emulated vblank 35-39/s under that load):
+
+    | DWM compositions (KMD flips/s) | before (etw1, f0d4515, load 289-341) | after (p3-1, 33dc4c1) |
+    |---|---|---|
+    | blt-model window, unpaced | 4.6 | **32.2** |
+    | blt-model window, capped at 60 | 9.4 | **31.7** |
+    | flip-model window | 15.9 | **39.3** |
+    | vblank notifications | 34-39 | 35-39 |
+
+    DWM now composes on every vblank it gets; under this load that is ~35 a second, on an idle host the
+    16.67 ms timer should give ~60 (not measurable today). Per DWM frame (ETW): render submissions 53 -> 3,
+    no `WAIT_ON_DMA_REFERENCE` blocks left; what remains is DWM waiting for its flip queue (vsync). Flip-model
+    d3d11test presented 769 frames in 20 s (387 before). fps of the blt app itself are not comparable at
+    this load (it is now throttled by DWM's present queue instead of running free).
+    Windows 7 (no DWM change, but the same UMD paths: Chupathingy maps dynamic buffers every frame),
+    Blood Gulch host + joiner in one VM: 32.9 / 51.7 fps with the first version (load ~300, Win11 VM running
+    alongside), 37.1 / 36.3 fps with the final one (load 300-325); before: 27.6 / 39.4 at load 146-224.
+
+67. **Checks on the WDDM 1.2 build** (33dc4c1, job `w11/jobs/tpl-checks`, one boot, load 320-390): session-0
+    offscreen d3d11test exact readback (7424 frames/20 s), session-0 window swap chain worked this boot
+    (581 frames, readback exact), user-session window exact, `modetest` 800x600 and back (both
+    `ChangeDisplaySettings` 0, right desktop in both modes). **Hand-over to the Basic Display Driver**
+    (`pnputil /disable-device`): dxgkrnl calls `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`, we report
+    1024x768, pitch 4096, X8R8G8B8 at the start of VRAM; Windows shows the adapter as Code 22, DWM keeps
+    running (same process), and the Basic Display Driver draws a correct desktop *into VRAM* (pmemsave of the
+    framebuffer: wallpaper, icons, taskbar), but **the screen shows a garbled picture** (the right bytes
+    scanned with the wrong layout) until the adapter is enabled again. So our side of the hand-over works;
+    vmvga's scan-out after `ENABLE` with `CONFIG_DONE` set and no screen object is not the plain legacy
+    framebuffer we describe (open; look at the patched vmvga's legacy hand-off path, `vmsvga_try_commit_mode`
+    / FB_OFFSET). `pnputil /enable-device`: our driver starts again, desktop and d3d11test right (526
+    frames, readback exact), no DWM dump.
+
+68. **GDI surfaces again, with the fixed UMD** (`KMD_DEFS=-DSVK_GDI_ACCEL`, job `w11/jobs/tpl-gdi`, load 335-407):
+    blt-model d3d11test presents into the window's GDI texture on the device, 1636 frames/20 s (816 without
+    GDI surfaces at load 310-375: not comparable at this load, but the old ~2x holds), DWM composes it 16-20
+    times a second at a vblank rate of 24-27 (was 8/s). **Still not correct**: the wallpaper and the desktop
+    icons stay black (taskbar, windows and console fine); an ETW trace with DxgKrnl's Cdd/Resource keywords
+    while explorer restarts shows no failing GDI-surface call of ours (VidMm placement "failures" are only its
+    hinted-segment pass). Only a handful of DxgkDdiRenderKm operations ever arrive (finding 61), so the
+    desktop's drawing goes some other way into the non-CPU-visible TEXTURE (likely needs CPU access or
+    `D3DKMDT_GDISURFACE_EXISTINGSYSMEM`, which requires a cache-coherent aperture segment we don't have).
+    Kept off by default.
 
 ## Open questions
 

@@ -3,8 +3,8 @@
  *
  * Why: with GDI surfaces refused, Windows 8+ gives every window a redirection
  * bitmap in system memory, presents a windowed D3D blt-model swap chain into
- * a CPU staging surface and lets DWM upload the picture now and then (DWM
- * composed a 100 fps window ~8 times a second, docs/own-driver.md finding 56).
+ * a CPU staging surface that DWM uploads (a CPU copy per present; DWM's own
+ * slowness there was the UMD's map waits, docs/own-driver.md finding 64).
  * With D3DKMDT_GDISURFACE_TEXTURE supported, the redirection surface is a
  * texture DWM samples and DXGI presents into on the device.
  *

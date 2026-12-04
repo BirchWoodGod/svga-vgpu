@@ -102,9 +102,9 @@ NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
 #ifndef SVK_GDI_ACCEL
         /*
          * Off by default: with it the redirection surfaces are textures and
-         * DXGI presents into them on the device, but DWM still composed a
-         * 240 fps blt-model window ~8 times a second, and the desktop
-         * wallpaper and icons went missing (docs/own-driver.md finding 61).
+         * DXGI presents into them on the device (about twice the app's fps),
+         * but the desktop wallpaper and icons go missing (docs/own-driver.md
+         * findings 61 and 68; DWM's slow compositions were the UMD's, 64).
          */
         return STATUS_NOT_SUPPORTED;
 #endif
