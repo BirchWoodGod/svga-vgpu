@@ -144,22 +144,26 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE hDevice)
 static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *pArg)
 {
     SVU_DEVICE *dev = pArg->hDrvDevice.pDrvPrivate;
-    D3D11DDI_DEVICEFUNCS *f = pArg->p11DeviceFuncs;
+    D3D11DDI_DEVICEFUNCS t11, *f;
+    UINT major = pArg->Interface >> 16, minor = pArg->Interface & 0xffff;
     void **slot;
     size_t i;
 
     svu_log("CreateDevice interface 0x%x version 0x%x flags 0x%x\n",
             pArg->Interface, pArg->Version, pArg->Flags);
-    if ((pArg->Interface >> 16) != 11)
-        return E_NOTIMPL;             /* D3D10.x device tables aren't implemented */
+    if (major != 11 && major != 10)
+        return E_NOTIMPL;
     ZeroMemory(dev, sizeof(*dev));
     dev->Adapter = hAdapter.pDrvPrivate;
     dev->hRTDevice = pArg->hRTDevice;
     dev->hRTCoreLayer = pArg->hRTCoreLayer;
     dev->KT = pArg->pKTCallbacks;
+    /* the D3D10 core-layer callbacks are a prefix of the D3D11 ones (we use pfnSetErrorCb) */
     dev->UM = pArg->p11UMCallbacks;
     dev->DXGI = pArg->DXGIBaseDDI.pDXGIBaseCallbacks;
 
+    /* D3D10.x devices get the D3D11 entry points through a converted table (d3d10.c) */
+    f = major == 11 ? pArg->p11DeviceFuncs : &t11;
     fill_stubs(f, sizeof(*f), g_dev_stub_ptrs, STUB_SLOTS);
     /* every CalcPrivate*Size slot returns our object size */
     slot = (void **)f;
@@ -169,6 +173,14 @@ static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CR
     }
     f->pfnDestroyDevice = destroy_device;
     svu_device_funcs(dev, f);
+    if (major == 10) {
+        /* D3D10.0 interfaces (minor 1, 3, 6, 9); the rest of major 10 is D3D10.1 */
+        if (minor == D3D10_0_DDI_MINOR_VERSION || minor == D3D10_0_x_DDI_MINOR_VERSION ||
+            minor == D3D10_0_x_vista_DDI_MINOR_VERSION || minor == D3D10_0_7_DDI_MINOR_VERSION)
+            svu_d3d10_0_funcs(&t11, pArg->pDeviceFuncs);
+        else
+            svu_d3d10_1_funcs(&t11, pArg->p10_1DeviceFuncs);
+    }
     if (FAILED(svu_device_init(dev)))
         return E_FAIL;
     fill_stubs(pArg->DXGIBaseDDI.pDXGIDDIBaseFunctions2, sizeof(DXGI1_1_DDI_BASE_FUNCTIONS),
@@ -209,7 +221,7 @@ static HRESULT APIENTRY get_supported_versions(D3D10DDI_HADAPTER hAdapter, UINT3
          * Windows 8+ runtimes: DXGI's CheckInterfaceSupport(ID3D10Device[1])
          * looks for these; without them Windows 11's DWM decides the adapter
          * is feature level 9 only and asks for D3D9 levels (DXGI_ERROR_UNSUPPORTED).
-         * Devices are only made for the D3D11 interface (create_device).
+         * D3D10.x devices reuse the D3D11 code (d3d10.c).
          */
         D3D10_0_x_DDI_SUPPORTED, D3D10_1_x_DDI_SUPPORTED,
     };

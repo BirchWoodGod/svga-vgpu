@@ -343,7 +343,7 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     E_INVALIDARG after our CreateAllocation succeeded; without `CpuVisible` it works.
 24. **UMD file version:** DXGI reads the UMD's version resource; svgaum.dll now has one
     (`umd/svgaum.rc`). With it a session-0 D3D11 device works too.
-25. **Windows 11 DWM still fails (open):** `CD3DDevice::GetAdapterInfo` (dwmcore) asks
+25. **Windows 11 DWM still fails (superseded by 38-40):** `CD3DDevice::GetAdapterInfo` (dwmcore) asks
     `IDXGIAdapter::CheckInterfaceSupport` for ID3D10Device1, then ID3D10Device; both fail, so DWM
     caps the adapter at feature level 9_3 and calls `D3D11CreateDevice` with 9_x levels only, which
     needs the D3D9 DDI -> DXGI_ERROR_UNSUPPORTED -> `MilFailFastForHR` (crash id 0x889800b0 =
@@ -428,6 +428,73 @@ What it took to get from "compiles" to the desktop. Useful for anyone writing a 
     ~19-20 fps in the 10-40 s window; async ring + queued surface define/destroy + `ref_sid` cache
     ~26 fps there (27.9 fps over 49 s, median 25 ms/frame). KMD time spent waiting: 25-50% -> ~10% (the
     per-frame drain before the present blit; a host-side present would remove it). Host busy 10-30%.
+
+### Windows 11 desktop on our driver (2026-12-03, branch `own-driver-d3d10`; findings renumbered 38-45 when merged)
+
+38. **Finding 25 had the wrong cause.** With the `D3D10_x` versions listed (already in cc4bf6c),
+    `IDXGIAdapter::CheckInterfaceSupport` returns S_OK for ID3D10Device1 and ID3D10Device, and
+    `D3D11CreateDevice` gives FL 10_1 and 10_0 alone (probe `guest/d3dtest/fltest.c`). On
+    Windows 11 dxgi's ID3D10Device1 check is `GetUMDFileNameInfo(KMTUMDVERSION_DX10)` plus a
+    `D3D11CreateDevice` at FL 10_1 through d3d11.dll's core; d3d11's `FillAPIVersions` asks a
+    FL 10_x device for D3D10_1, D3D10_1_x, D3D10_1_7 and then the same D3D11 DDI versions as
+    FL 11_0, so our D3D11 interface serves it. No D3D10 device table is created on this path.
+39. **D3D10.0/10.1 device tables anyway** (`umd/d3d10.c`): `CreateDevice` accepts interface
+    major 10 and fills `D3D10DDI_DEVICEFUNCS` / `D3D10_1DDI_DEVICEFUNCS` from the D3D11 table.
+    91 entries have the same name and type in all three tables and are copied; the rest are
+    converted: CreateResource (no ByteStride), CreateShaderResourceView (10.1 lacks BufferEx,
+    10.0 cube views have no First2DArrayFace/NumCubes), CreateDepthStencilView (no Flags),
+    SetRenderTargets (no UAVs), CreateBlendState (10.0's single blend function),
+    ResourceConvert(Region) = copy (region). For runtimes that do open the D3D10 interfaces
+    (Windows 7's d3d10core/d3d10_1core).
+40. **The real gate: dxgkrnl called our KMD "WDDM 1.0".** `gpuinfo` (KMTQAITYPE_DRIVERVERSION)
+    said 1000 although DxgkInitialize gets `DXGKDDI_INTERFACE_VERSION_WIN7`. dwmcore's
+    `CD3DDevice::GetAdapterInfo` caps any adapter below 1105 (KMT_DRIVERVERSION_WDDM_1_1) at
+    FL 9_3, then `CreateD3D11Device` asks for 9_x levels only -> D3D9 UMD -> fail-fast
+    0x889800b0 (that code is only DWM's "not AMD/NVIDIA/Intel/Qualcomm" marker, set before
+    the call; the real error is the HRESULT of `D3D11CreateDevice`). Windows 11's
+    `DXGADAPTER::Initialize` reports 1105 for a pre-WDDM-1.2 driver only if it has
+    `DxgkDdiRenderKm` **and** `DXGK_DRIVERCAPS.PresentationCaps.SupportKernelModeCommandBuffer`
+    (adapter+0x978 is the DRIVERCAPS copy, +0x9ac PresentationCaps, bit 2); otherwise 1000. The
+    KMD now sets the bit on Windows 8 and later (driver.c, RtlGetVersion); RenderKm logs the GDI
+    ops it gets and emits an empty buffer (Windows 11's CDD sent none in our runs). Not on
+    Windows 7: its CDD would route GDI drawing to RenderKm, which doesn't draw yet. Found with dxgkrnl's public PDB:
+    `DxgkGetDriverVersionNoLock` reads adapter+0xbd4, written only in `DXGADAPTER::Initialize`.
+41. **NO_OVERWRITE maps failed on Windows 11** (`Map type 5 -> E_INVALIDARG`, device removed;
+    DWM recreated its device ~200 times a minute). VidMm refuses `IgnoreSync` for our VRAM
+    segment (as on Windows 7), and the retry reused the `D3DDDICB_LOCK` that the failed call
+    had written into, so the plain lock failed too. The retry now starts from a zeroed struct
+    (Map and the shadow Unmap). Probe: `guest/d3dtest/maptest.c`.
+42. **DWM presents with Flip** (`DXGI_DDI_PRESENT_FLAGS` 0x2, no destination) through a 3-buffer
+    swap chain of primaries (`pPrimaryDesc` set, 1024x768 BGRA, bind 0xa8 = SRV|RT|UAV,
+    `D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE` 0x20000). Passing our internal shadow
+    allocation as the flip source made `PresentCb` fail (E_INVALIDARG, DWM tore its device down
+    again). For a flip the UMD now reads the back buffer back into its own allocation (the MOB
+    lives in VRAM) and presents that allocation. The KMD's Present also accepts `Flags.Flip`
+    (NOP buffer), but Windows 11 never sent one to us.
+43. **RotateResourceIdentities** (DXGI slot 5) was a stub, so the swap chain's handles never
+    changed allocations. It now rotates the driver data of the resources (keeping each runtime
+    handle) and redefines every live RTV/SRV/DSV of a rotated resource against its new surface
+    (views remember their define command; the sid field is re-patched).
+44. **Emulated flips and the hidden source.** For our WDDM 1.1 driver dxgkrnl doesn't execute
+    DWM's flips through `DxgkDdiSetVidPnSourceAddress`: the composed desktop ends up in the GDI
+    primary's VRAM (QMP `pmemsave` of 0x80000000 showed the full desktop with taskbar while the
+    screen still showed the boot spinner). When DWM takes the source
+    (`SetVidPnSourceOwner` -> `ADAPTER_DISPLAY::EnsureGdiOutput` -> `DmmDisablePathsFromVidPnSource`,
+    caller chain logged in `SetVidPnSourceVisibility` and resolved with dxgkrnl's public PDB)
+    the source is made invisible and stays so. Our present blt skipped the screen update while
+    invisible, and vmvga shows VRAM only after an explicit `BLIT_GMRFB_TO_SCREEN`. Fixes: the
+    present blt always updates the screen (vmvga can't blank anyway); the KMD marks the screen
+    dirty after every DX command stream, and the 60 Hz vsync timer (now running for good once
+    started; VsyncOn only gates the CRTC_VSYNC notifications) re-blits the whole screen at most
+    30 times a second when dirty, and always while the scan-out is a flipped D3D surface.
+
+45. **Result:** Windows 11 24H2 logs on and shows its desktop composed by DWM on our KMD + D3D11
+    UMD (`docs/own-driver-win11-desktop.jpg`), and d3d11test runs in a DWM-composed window next
+    to it (`docs/own-driver-win11-desktop-d3d11test.jpg`; readback exact, ~50 frames/s, in the
+    user session and in session 0).
+    dxgkrnl reports the driver as WDDM 1.1 (KMT version 1105). Still open: the taskbar's
+    acrylic background isn't drawn (icons are), the source stays "invisible" in dxgkrnl's view,
+    and the screen refresh is a full-screen re-blit (fine at 1024x768, wasteful later).
 
 **DDI sequence of d3d11test (the triangle), in order:** CheckCounterInfo, CheckFormatSupport,
 CheckMultisampleQualityLevels; CreateBlendState / DepthStencilState / RasterizerState / Sampler

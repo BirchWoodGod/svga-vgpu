@@ -6,6 +6,8 @@
  * dispmprt.h DDIs). SPDX-License-Identifier: MIT
  */
 #include "svgakmd.h"
+
+BOOLEAN g_svk_win8_or_later;   /* set in DriverEntry (RtlGetVersion) */
 #include "svga3d_reg.h"
 #include <acpiioct.h>
 #include <stdarg.h>
@@ -180,6 +182,7 @@ static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
     svk_log_backtrace("StopDevice");
     if (a->VsyncInit) {
         InterlockedExchange(&a->VsyncOn, 0);
+        InterlockedExchange(&a->VsyncTimerOn, 0);
         KeCancelTimer(&a->VsyncTimer);
         KeFlushQueuedDpcs();
     }
@@ -422,7 +425,20 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
-    if (!a->VsyncOn || !a->Started)
+    if (!a->Started)
+        return;
+    /*
+     * vmvga shows VRAM only on an explicit blit. On Windows 11 the desktop
+     * reaches the scanned-out VRAM without a present blt we could hook (DWM's
+     * surfaces are read back into it), so at most 30 times a second re-blit the
+     * whole screen when GPU work ran since the last refresh, and always while
+     * the scan-out is a flipped D3D surface. Windows 7 presents through our
+     * present blt (which updates the screen itself): no re-blit there.
+     */
+    if (a->ScreenDefined && g_svk_win8_or_later && (++a->VsyncTicks & 1) == 0 &&
+        (a->ScanoutIsD3D || InterlockedExchange(&a->ScreenDirty, 0)))
+        svk_update_rect(a, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
+    if (!a->VsyncOn)
         return;
     svk_tl("vsync", 0, 0);
     RtlZeroMemory(&c, sizeof(c));
@@ -441,12 +457,16 @@ static void svk_vsync_enable(SVK_ADAPTER *a, BOOLEAN on)
         KeInitializeDpc(&a->VsyncDpc, svk_vsync_dpc, a);
         a->VsyncInit = TRUE;
     }
-    if (on && InterlockedExchange(&a->VsyncOn, 1) == 0) {
+    /*
+     * The timer keeps running once started (it also refreshes a flipped D3D
+     * scan-out, which must not stop when dxgkrnl turns vsync interrupts off);
+     * VsyncOn only gates the CRTC_VSYNC notifications.
+     */
+    InterlockedExchange(&a->VsyncOn, on ? 1 : 0);
+    if (on && InterlockedExchange(&a->VsyncTimerOn, 1) == 0) {
         LARGE_INTEGER due;
         due.QuadPart = -166667;                     /* 16.7 ms, relative */
         KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
-    } else if (!on && InterlockedExchange(&a->VsyncOn, 0) == 1) {
-        KeCancelTimer(&a->VsyncTimer);
     }
 }
 
@@ -501,6 +521,11 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
         caps->PresentationCaps.Value = 0;
         caps->PresentationCaps.NoScreenToScreenBlt = 1;
         caps->PresentationCaps.NoOverlapScreenBlt = 1;
+        /* Without this bit Windows 8+'s dxgkrnl reports a WDDM 1.1 driver as
+           WDDM 1.0 (KMT driver version 1000) and Windows 11's DWM limits it to
+           FL 9_3. Windows 7's CDD would send its GDI drawing to RenderKm, which
+           doesn't draw yet, so only from Windows 8 on (its CDD sent nothing). */
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = g_svk_win8_or_later;
         caps->MaxQueuedFlipOnVSync = 0;
         caps->FlipCaps.Value = 0;
         caps->SchedulingCaps.Value = 0;
@@ -811,6 +836,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                               REG_DWORD, &mark, sizeof(mark));
     }
     SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
+    {
+        RTL_OSVERSIONINFOW v;
+        RtlZeroMemory(&v, sizeof(v));
+        v.dwOSVersionInfoSize = sizeof(v);
+        if (NT_SUCCESS(RtlGetVersion(&v)))
+            g_svk_win8_or_later = v.dwMajorVersion > 6 || (v.dwMajorVersion == 6 && v.dwMinorVersion >= 2);
+        SVK_LOG("Windows %u.%u build %u\n", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
+    }
     svk_log_backtrace("DriverEntry");
 
     RtlZeroMemory(&d, sizeof(d));
@@ -887,8 +920,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      */
     d.DxgkDdiSetDisplayPrivateDriverFormat = SvkSetDisplayPrivateDriverFormat;
 
-    /* Win7 entries: kernel-mode GDI render (unused: no
-       SupportKernelModeCommandBuffer cap) and the CCD capability query. */
+    /* Win7 entries: kernel-mode GDI render (SupportKernelModeCommandBuffer)
+       and the CCD capability query. */
     d.DxgkDdiRenderKm = SvkRender;
     d.DxgkDdiQueryVidPnHWCapability = SvkQueryVidPnHWCapability;
 

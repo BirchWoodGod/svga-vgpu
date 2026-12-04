@@ -50,6 +50,26 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
                   pArg->pDmaBuffer, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, pArg->DmaBufferSegmentId,
                   pArg->pAllocationList[0].SegmentId, (ULONGLONG)pArg->pAllocationList[0].PhysicalAddress.QuadPart,
                   pArg->pAllocationList[1].SegmentId, (ULONGLONG)pArg->pAllocationList[1].PhysicalAddress.QuadPart);
+    if (pArg->Flags.Flip) {
+        SVK_LOG_FEW(20, "Present flip: src seg %u 0x%llx\n", pArg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].SegmentId,
+                    (ULONGLONG)pArg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.QuadPart);
+        /*
+         * Flip: nothing to copy. The UMD has read the back buffer into its
+         * allocation; when this buffer completes dxgkrnl calls
+         * DxgkDdiSetVidPnSourceAddress with that allocation and the screen
+         * object follows it.
+         */
+        SVK_CMD_HDR *nop = pArg->pDmaBuffer;
+        if (pArg->DmaSize < sizeof(*nop) || pArg->PatchLocationListOutSize < 1)
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        nop->Op = SVK_OP_NOP;
+        nop->Size = sizeof(*nop);
+        RtlZeroMemory(pl, sizeof(*pl));
+        pl[0].AllocationIndex = DXGK_PRESENT_SOURCE_INDEX;
+        pArg->pPatchLocationListOut = pl + 1;
+        pArg->pDmaBuffer = (PUCHAR)pArg->pDmaBuffer + sizeof(*nop);
+        return STATUS_SUCCESS;
+    }
     if (!pArg->Flags.Blt && !pArg->Flags.ColorFill) {
         SVK_LOG("Present: flags 0x%x not supported\n", pArg->Flags.Value);
         return STATUS_NOT_SUPPORTED;
@@ -94,12 +114,28 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
     return STATUS_SUCCESS;
 }
 
-/* Only a user-mode driver sends Render; we don't have one yet. */
+/*
+ * DxgkDdiRenderKm: GDI hardware acceleration (kernel-mode command buffers from
+ * CDD). We report PresentationCaps.SupportKernelModeCommandBuffer because
+ * dxgkrnl calls a WDDM 1.1 driver without it "WDDM 1.0" (KMT driver version
+ * 1000), and Windows 11's DWM then caps the adapter at feature level 9_3.
+ * Bring-up: log the operations and emit an empty DMA buffer.
+ */
 NTSTATUS APIENTRY SvkRender(const HANDLE hContext, DXGKARG_RENDER *pArg)
 {
+    static LONG logged;
+    const UCHAR *p = pArg->pCommand, *end = p + pArg->CommandLength;
     UNREFERENCED_PARAMETER(hContext);
-    UNREFERENCED_PARAMETER(pArg);
-    return STATUS_NOT_SUPPORTED;
+    while (p + FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) <= end) {
+        const DXGK_RENDERKM_COMMAND *c = (const DXGK_RENDERKM_COMMAND *)p;
+        if (InterlockedIncrement(&logged) <= 64)
+            SVK_LOG("RenderKm op %d size %u allocs %u\n", (int)c->OpCode, c->CommandSize,
+                    pArg->AllocationListSize);
+        if (c->CommandSize == 0)
+            break;
+        p += c->CommandSize;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -290,8 +326,15 @@ static void exec_rect(SVK_ADAPTER *a, const SVK_CMD_BLT *c, RECT d)
                 ((PULONG)dst)[x] = c->Color;
         }
     }
+    /*
+     * Update the screen even while the source is "invisible": Windows 11
+     * hides it when DWM takes ownership of the source (SetVidPnSourceOwner ->
+     * EnsureGdiOutput) and then, for a WDDM 1.1 driver, turns DWM's flips into
+     * blts to this primary without making it visible again. vmvga can't blank
+     * the screen anyway.
+     */
     toPrimary = a->PrimaryValid && c->Dst.Address == a->PrimaryAddress;
-    if (toPrimary && a->SourceVisible)
+    if (toPrimary)
         svk_update_rect(a, d.left, d.top, w, h);
 }
 
@@ -307,6 +350,8 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
             break;
         case SVK_OP_DXSTREAM:
             svk_execute_dx(a, (const SVK_DXSTREAM_HDR *)h);
+            /* a readback may have landed in the scanned-out VRAM */
+            InterlockedExchange(&a->ScreenDirty, 1);
             break;
         case SVK_OP_BLT:
         case SVK_OP_COLORFILL: {

@@ -387,6 +387,12 @@ NTSTATUS APIENTRY SvkSetVidPnSourceAddress(const HANDLE hAdapter,
     if (NT_SUCCESS(st)) {
         a->PrimaryAddress = addr;
         a->PrimaryValid = TRUE;
+        /*
+         * A flipped D3D surface (Windows 11's DWM) changes without any present
+         * blt reaching us, and vmvga shows VRAM only on an explicit blit: the
+         * vsync tick refreshes the screen object while this is the case.
+         */
+        a->ScanoutIsD3D = alloc && alloc->Info.Magic == SVK_ALLOC_MAGIC && alloc->Info.Type == SVK_ALLOC_GENERIC;
     }
     return st;
 }
@@ -399,6 +405,11 @@ NTSTATUS APIENTRY SvkSetVidPnSourceVisibility(const HANDLE hAdapter,
         return STATUS_SUCCESS;
     a->SourceVisible = pArg->Visible;
     svk_screen_blank(a, !pArg->Visible);
+    if (!pArg->Visible) {
+        static LONG n;
+        if (InterlockedIncrement(&n) <= 6)
+            svk_log_backtrace("SetVisibility(FALSE)");
+    }
     return STATUS_SUCCESS;
 }
 

@@ -225,6 +225,9 @@ typedef struct _SVK_ADAPTER {
     BOOLEAN SourceVisible;
     ULONGLONG PrimaryAddress;    /* segment address of the visible primary */
     BOOLEAN PrimaryValid;
+    BOOLEAN ScanoutIsD3D;        /* scan-out is a flipped D3D surface (DWM): refreshed at vsync */
+    volatile LONG ScreenDirty;   /* GPU work ran since the last screen refresh (vsync tick re-blits) */
+    ULONG VsyncTicks;
 
     /* Scheduler state */
     volatile UINT LastSubmittedFence;
@@ -259,6 +262,7 @@ typedef struct _SVK_ADAPTER {
     KDPC VsyncDpc;
     BOOLEAN VsyncInit;
     volatile LONG VsyncOn;
+    volatile LONG VsyncTimerOn;
 } SVK_ADAPTER;
 
 #define SVK_DEVICE_MAGIC  0x44564b53   /* 'SKVD' */
