@@ -51,6 +51,12 @@ typedef struct _SVK_ALLOC_INFO {
 /* private commands in the UMD stream (SVGA3dCmdHeader id) */
 #define SVK_UCMD_BASE   0x53560100
 #define SVK_UCMD_SHADER (SVK_UCMD_BASE + 1)   /* SVK_UCMD_SHADER_BODY + code */
+/*
+ * A flip (DXGI Present with Flags.Flip, Windows 8+ DWM): one 32-bit surface id,
+ * patched like any other sid, of the allocation the stream has just read back.
+ * The KMD shows that allocation once the buffer has run.
+ */
+#define SVK_UCMD_FLIP   (SVK_UCMD_BASE + 2)
 
 typedef struct _SVK_UCMD_SHADER_BODY {
     unsigned int ShaderId;       /* DX shader id (cotable index) */

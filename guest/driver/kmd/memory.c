@@ -290,6 +290,11 @@ NTSTATUS APIENTRY SvkBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGIN
                       pArg->Transfer.Source.SegmentId, pArg->Transfer.Destination.SegmentId,
                       (ULONGLONG)size, off, pArg->Transfer.MdlOffset);
         RtlCopyMemory(dst, src, size);
+        if (pArg->Transfer.Source.SegmentId == SVK_SEGMENT_VRAM)
+            svk_screen_paging(a, (ULONGLONG)pArg->Transfer.Source.SegmentAddress.QuadPart + off,
+                              pArg->Transfer.Destination.SegmentId == SVK_SEGMENT_VRAM
+                                  ? (ULONGLONG)pArg->Transfer.Destination.SegmentAddress.QuadPart + off : 0,
+                              size);
         break;
     }
     case DXGK_OPERATION_FILL: {

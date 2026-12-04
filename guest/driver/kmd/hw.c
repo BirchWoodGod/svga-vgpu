@@ -108,39 +108,16 @@ void svk_fifo_write_cmd(SVK_ADAPTER *a, const ULONG *words, ULONG count)
 /* ------------------------------------------------------------------ */
 
 /*
- * Tell the host which part of the screen changed. With screen objects this
- * is a blit from the "GMR framebuffer" (our primary, in VRAM) to screen 0,
- * the screen-object present path; vmvga also needs a full-screen one after
- * each DEFINE_SCREEN before it shows the new backing. Without screen
- * objects: the legacy SVGA_CMD_UPDATE.
+ * The screen object is defined without a backing store, so vmvga keeps its
+ * own copy of the screen and BLIT_GMRFB_TO_SCREEN copies into it from the
+ * "GMR framebuffer", which may point anywhere in VRAM. That lets the screen
+ * show either the GDI primary or a buffer DWM flipped (the UMD tells us which,
+ * SVK_UCMD_FLIP), and the copy is taken only once the buffer is complete.
+ * Before, the screen was backed by the primary's VRAM: Windows 11's DWM
+ * flips between three buffers of its own, so the screen kept showing
+ * whichever stale buffer or other allocation happened to sit at the primary's
+ * address. Without screen objects: the legacy SVGA_CMD_UPDATE.
  */
-void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    if (a->ScreenObjects && a->ScreenDefined) {
-        ULONG cmd[8];
-        cmd[0] = SVGA_CMD_BLIT_GMRFB_TO_SCREEN;
-        cmd[1] = (ULONG)x;          /* srcOrigin */
-        cmd[2] = (ULONG)y;
-        cmd[3] = (ULONG)x;          /* destRect left, top, right, bottom */
-        cmd[4] = (ULONG)y;
-        cmd[5] = (ULONG)(x + w);
-        cmd[6] = (ULONG)(y + h);
-        cmd[7] = 0;                 /* screen id */
-        svk_fifo_write_cmd(a, cmd, 8);
-    } else {
-        ULONG cmd[5];
-        cmd[0] = SVGA_CMD_UPDATE;
-        cmd[1] = (ULONG)x;
-        cmd[2] = (ULONG)y;
-        cmd[3] = (ULONG)w;
-        cmd[4] = (ULONG)h;
-        svk_fifo_write_cmd(a, cmd, 5);
-    }
-}
-
-/* The source of BLIT_GMRFB_TO_SCREEN: the primary in VRAM, 32 bpp. */
 static void define_gmrfb(SVK_ADAPTER *a, ULONGLONG vramOffset, ULONG pitch)
 {
     ULONG cmd[5];
@@ -150,13 +127,151 @@ static void define_gmrfb(SVK_ADAPTER *a, ULONGLONG vramOffset, ULONG pitch)
     cmd[3] = pitch;                  /* bytesPerLine */
     cmd[4] = 32 | (24 << 8);         /* format: bitsPerPixel 32, colorDepth 24 */
     svk_fifo_write_cmd(a, cmd, 5);
+    a->GmrfbOffset = vramOffset;
+    a->GmrfbPitch = pitch;
+    a->GmrfbValid = TRUE;
+}
+
+/* Copy a rect of the screen from the buffer at segment address `addr` (ScreenLock held). */
+static void blit_locked(SVK_ADAPTER *a, ULONGLONG addr, ULONG pitch, LONG x, LONG y, LONG w, LONG h)
+{
+    ULONGLONG off;
+    ULONG cmd[8];
+    if (w <= 0 || h <= 0 || pitch == 0 || addr < (ULONGLONG)a->VramPhys.QuadPart ||
+        addr + (ULONGLONG)pitch * (ULONG)(y + h) > (ULONGLONG)a->VramPhys.QuadPart + a->VramSize)
+        return;
+    off = addr - (ULONGLONG)a->VramPhys.QuadPart;
+    if (!a->GmrfbValid || a->GmrfbOffset != off || a->GmrfbPitch != pitch)
+        define_gmrfb(a, off, pitch);
+    cmd[0] = SVGA_CMD_BLIT_GMRFB_TO_SCREEN;
+    cmd[1] = (ULONG)x;          /* srcOrigin */
+    cmd[2] = (ULONG)y;
+    cmd[3] = (ULONG)x;          /* destRect left, top, right, bottom */
+    cmd[4] = (ULONG)y;
+    cmd[5] = (ULONG)(x + w);
+    cmd[6] = (ULONG)(y + h);
+    cmd[7] = 0;                 /* screen id */
+    svk_fifo_write_cmd(a, cmd, 8);
+}
+
+/* The primary changed in this rect (present blt): show it. */
+void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h)
+{
+    KIRQL irql;
+    if (w <= 0 || h <= 0)
+        return;
+    if (!a->ScreenObjects) {
+        ULONG cmd[5];
+        cmd[0] = SVGA_CMD_UPDATE;
+        cmd[1] = (ULONG)x;
+        cmd[2] = (ULONG)y;
+        cmd[3] = (ULONG)w;
+        cmd[4] = (ULONG)h;
+        svk_fifo_write_cmd(a, cmd, 5);
+        return;
+    }
+    if (!a->ScreenDefined || !a->PrimaryValid)
+        return;
+    irql = svk_lock(&a->ScreenLock);
+    if (a->ShowAddress != a->PrimaryAddress || a->ShowPitch != a->CurPitch) {
+        /* the screen showed a flipped buffer: back to the primary, all of it */
+        a->ShowAddress = a->PrimaryAddress;
+        a->ShowPitch = a->CurPitch;
+        x = y = 0;
+        w = (LONG)a->CurWidth;
+        h = (LONG)a->CurHeight;
+    }
+    blit_locked(a, a->ShowAddress, a->ShowPitch, x, y, w, h);
+    svk_unlock(&a->ScreenLock, irql);
+    InterlockedIncrement(&a->StPresPrim);
+}
+
+/* Copy the whole screen again from what it shows now. */
+void svk_screen_refresh(SVK_ADAPTER *a)
+{
+    KIRQL irql;
+    if (!a->ScreenObjects || !a->ScreenDefined)
+        return;
+    irql = svk_lock(&a->ScreenLock);
+    blit_locked(a, a->ShowAddress, a->ShowPitch, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
+    svk_unlock(&a->ScreenLock, irql);
+    InterlockedIncrement(&a->StRefresh);
+}
+
+/* A DMA buffer with fence `fence` reads a flipped front buffer back into `address`. */
+void svk_flip_queue(SVK_ADAPTER *a, ULONGLONG address, ULONG pitch, UINT fence)
+{
+    KIRQL irql = svk_lock(&a->ScreenLock);
+    SVK_FLIP *f;
+    if (a->FlipCount == SVK_MAX_FLIPS) {     /* drop the oldest */
+        a->FlipFirst++;
+        a->FlipCount--;
+    }
+    f = &a->Flips[(a->FlipFirst + a->FlipCount) % SVK_MAX_FLIPS];
+    f->Address = address;
+    f->Pitch = pitch;
+    f->Fence = fence;
+    a->FlipCount++;
+    svk_unlock(&a->ScreenLock, irql);
+    InterlockedIncrement(&a->StFlips);
+}
+
+/*
+ * Vsync tick (Windows 8+): show the newest flip whose DMA buffer has run.
+ * Older finished flips are skipped; unfinished ones wait for a later tick
+ * (taking the newest flip regardless would starve the screen while DWM keeps
+ * submitting). A flipped D3D scan-out set by SetVidPnSourceAddress is copied
+ * every tick.
+ */
+void svk_flip_show(SVK_ADAPTER *a)
+{
+    KIRQL irql;
+    BOOLEAN found = FALSE;
+    if (!a->ScreenObjects || !a->ScreenDefined)
+        return;
+    irql = svk_lock(&a->ScreenLock);
+    while (a->FlipCount) {
+        SVK_FLIP *f = &a->Flips[a->FlipFirst % SVK_MAX_FLIPS];
+        if ((LONG)(a->LastCompletedFence - f->Fence) < 0)
+            break;
+        a->ShowAddress = f->Address;
+        a->ShowPitch = f->Pitch;
+        a->FlipFirst++;
+        a->FlipCount--;
+        found = TRUE;
+    }
+    if (found || a->ScanoutIsD3D)
+        blit_locked(a, a->ShowAddress, a->ShowPitch, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
+    svk_unlock(&a->ScreenLock, irql);
+    if (found)
+        InterlockedIncrement(&a->StFlipsShown);
+}
+
+/*
+ * Paging moves `size` bytes of VRAM at `src` (to VRAM at `dst`, or out of
+ * VRAM when dst is 0): follow the screen's source and queued flips, so a
+ * later refresh doesn't copy whatever moves into the old place.
+ */
+void svk_screen_paging(SVK_ADAPTER *a, ULONGLONG src, ULONGLONG dst, ULONGLONG size)
+{
+    KIRQL irql = svk_lock(&a->ScreenLock);
+    ULONG i;
+    if (a->ShowAddress >= src && a->ShowAddress < src + size)
+        a->ShowAddress = dst ? dst + (a->ShowAddress - src) : 0;
+    for (i = 0; i < a->FlipCount; i++) {
+        SVK_FLIP *f = &a->Flips[(a->FlipFirst + i) % SVK_MAX_FLIPS];
+        if (f->Address >= src && f->Address < src + size)
+            f->Address = dst ? dst + (f->Address - src) : 0;
+    }
+    svk_unlock(&a->ScreenLock, irql);
 }
 
 /*
  * Show `width` x `height` (32 bpp) from VRAM offset `vramOffset` with the
  * given pitch. With screen objects this is SVGA_CMD_DEFINE_SCREEN for
- * screen 0 backed by the framebuffer GMR (VRAM); otherwise the legacy
- * WIDTH/HEIGHT registers, where the device decides the offset itself.
+ * screen 0 without a backing store (see above) and a full copy from that
+ * VRAM; otherwise the legacy WIDTH/HEIGHT registers, where the device
+ * decides the offset itself.
  */
 NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
                          ULONG pitch, ULONGLONG vramOffset)
@@ -166,6 +281,7 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
             ULONG Cmd;
             SVGAFifoCmdDefineScreen Body;
         } c;
+        KIRQL irql;
         RtlZeroMemory(&c, sizeof(c));
         c.Cmd = SVGA_CMD_DEFINE_SCREEN;
         c.Body.screen.structSize = sizeof(SVGAScreenObject);
@@ -175,17 +291,23 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
         c.Body.screen.size.height = height;
         c.Body.screen.root.x = 0;
         c.Body.screen.root.y = 0;
-        c.Body.screen.backingStore.ptr.gmrId = SVGA_GMR_FRAMEBUFFER;
-        c.Body.screen.backingStore.ptr.offset = (ULONG)vramOffset;
-        c.Body.screen.backingStore.pitch = pitch;
+        c.Body.screen.backingStore.ptr.gmrId = SVGA_GMR_NULL;
         c.Body.screen.cloneCount = 0;
         /* Legacy registers too, so the device leaves VGA mode. */
         svk_reg_write(a, SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);
+        irql = svk_lock(&a->ScreenLock);
         svk_fifo_write_cmd(a, (const ULONG *)&c, sizeof(c) / 4);
-        define_gmrfb(a, vramOffset, pitch);
-        svk_fifo_sync(a);
+        a->CurWidth = width;
+        a->CurHeight = height;
+        a->CurPitch = pitch;
         a->ScreenDefined = TRUE;
-        SVK_LOG("scanout: screen object %ux%u pitch %u vram+0x%llx\n",
+        a->ShowAddress = (ULONGLONG)a->VramPhys.QuadPart + vramOffset;
+        a->ShowPitch = pitch;
+        a->FlipCount = 0;        /* flips of the old mode */
+        blit_locked(a, a->ShowAddress, pitch, 0, 0, (LONG)width, (LONG)height);
+        svk_unlock(&a->ScreenLock, irql);
+        svk_fifo_sync(a);
+        SVK_LOG("scanout: screen object %ux%u pitch %u from vram+0x%llx\n",
                 width, height, pitch, vramOffset);
     } else {
         ULONG devPitch, fbOffset;
@@ -199,11 +321,11 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
                 width, height, devPitch, fbOffset, pitch, vramOffset);
         if (devPitch != pitch || fbOffset != vramOffset)
             return STATUS_NOT_SUPPORTED;
+        a->CurWidth = width;
+        a->CurHeight = height;
+        a->CurPitch = pitch;
+        svk_update_rect(a, 0, 0, (LONG)width, (LONG)height);
     }
-    a->CurWidth = width;
-    a->CurHeight = height;
-    a->CurPitch = pitch;
-    svk_update_rect(a, 0, 0, (LONG)width, (LONG)height);
     return STATUS_SUCCESS;
 }
 
@@ -211,11 +333,12 @@ void svk_screen_blank(SVK_ADAPTER *a, BOOLEAN blank)
 {
     /*
      * Milestone 1: vmvga accepts SVGA_SCREEN_BLANKING but keeps showing the
-     * last picture, so blanking is only logged. Unblanking redraws.
+     * last picture, so blanking is only logged. Unblanking redraws what the
+     * screen shows (the primary or DWM's last flip).
      */
     SVK_LOG("screen %s\n", blank ? "blank" : "unblank");
-    if (!blank && a->ScreenDefined)
-        svk_update_rect(a, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
+    if (!blank)
+        svk_screen_refresh(a);
 }
 
 /* Hand the display back to VGA (reset, bugcheck, driver stop). */
@@ -242,6 +365,7 @@ NTSTATUS svk_hw_init(SVK_ADAPTER *a)
 
     KeInitializeSpinLock(&a->RegLock);
     KeInitializeSpinLock(&a->FifoLock);
+    KeInitializeSpinLock(&a->ScreenLock);
 
     /* Version negotiation: write the newest ID we speak, read back. */
     svk_reg_write(a, SVGA_REG_ID, SVGA_ID_2);

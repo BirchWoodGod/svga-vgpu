@@ -34,6 +34,7 @@ typedef struct _SVU_RESOURCE {
     UINT RefGen, RefIdx;
     struct _SVU_BUFHEAP *Heap;   /* suballocated: lives in this heap at HeapOff (no own allocation) */
     UINT HeapOff;
+    BOOL Opened;                 /* OpenResource: the allocation belongs to the creator */
     UINT Class;                  /* leak check: live-count class (svu_timing_report) */         /* ref_sid: its allocation-list slot in submission RefGen */   /* dbg-srvdump: nonzero bytes of subresource 0 in the initial data / after the copy */
 } SVU_RESOURCE;
 C_ASSERT(sizeof(SVU_RESOURCE) <= SVU_OBJECT_SIZE);
@@ -1037,8 +1038,10 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
         HeapFree(GetProcessHeap(), 0, r->DbgCopy);
         r->DbgCopy = NULL;
     }
-    if (r->hAlloc == 0)
+    if (r->hAlloc == 0 || r->Opened) {
+        r->hAlloc = 0;
         return;
+    }
     ZeroMemory(&de, sizeof(de));
     de.NumAllocations = 1;
     de.HandleList = &r->hAlloc;
@@ -1046,6 +1049,75 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     InterlockedDecrement(&g_live_res);
     InterlockedDecrement(&g_live_class[r->Class & 7]);
     r->hAlloc = 0;
+}
+
+/*
+ * OpenResource: another device's shared resource (Windows 11's DWM opens the
+ * shell's and apps' surfaces: taskbar, Start menu, windows). Until now this
+ * was a logging stub, so DWM used opened resources whose driver data was
+ * whatever the runtime's memory held (random allocation handle, and since the
+ * buffer heap a random Heap pointer: DWM crashed in ref_sid/destroy_resource).
+ * The allocation's private data is the creator's SVK_ALLOC_INFO; the rest of
+ * the description is derived from it.
+ */
+static void APIENTRY open_resource(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_OPENRESOURCE *a,
+                                   D3D10DDI_HRESOURCE hRes, D3D10DDI_HRTRESOURCE hRT)
+{
+    SVU_RESOURCE *r = RES(hRes);
+    const SVK_ALLOC_INFO *in;
+    UINT i;
+    UNREFERENCED_PARAMETER(hDev);
+
+    ZeroMemory(r, sizeof(*r));
+    r->hRT = hRT;
+    r->Opened = TRUE;
+    r->Mips = r->Layers = 1;
+    r->Bw = r->Bh = 1;
+    r->Bb = 4;
+    r->Dimension = D3D10DDIRESOURCE_TEXTURE2D;
+    if (a->NumAllocations < 1 || a->pOpenAllocationInfo == NULL) {
+        svu_log("OpenResource: no allocation\n");
+        return;
+    }
+    r->hAlloc = a->pOpenAllocationInfo[0].hAllocation;
+    in = a->pOpenAllocationInfo[0].pPrivateDriverData;
+    if (in == NULL || a->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(*in) || in->Magic != SVK_ALLOC_MAGIC) {
+        SVU_LOG_FEW(10, "OpenResource: a%x has no driver data (%u bytes)\n", r->hAlloc,
+                    a->pOpenAllocationInfo[0].PrivateDriverDataSize);
+        return;
+    }
+    r->Info = *in;
+    r->Mips = in->MipLevels ? in->MipLevels : 1;
+    r->Layers = in->ArraySize ? in->ArraySize : 1;
+    r->Format = DXGI_FORMAT_UNKNOWN;
+    for (i = 0; i < ARRAYSIZE(g_formats); i++)
+        if (g_formats[i].Svga == in->SvgaFormat) {
+            r->Format = g_formats[i].Dxgi;
+            r->Bw = r->Bh = g_formats[i].Bw;
+            r->Bb = g_formats[i].Bb;
+            break;
+        }
+    if (in->SurfaceFlags & SVGA3D_SURFACE_CUBEMAP)
+        r->Dimension = D3D10DDIRESOURCE_TEXTURECUBE;
+    else if (in->SurfaceFlags & SVGA3D_SURFACE_1D)
+        r->Dimension = D3D10DDIRESOURCE_TEXTURE1D;
+    else if (in->Depth > 1)
+        r->Dimension = D3D10DDIRESOURCE_TEXTURE3D;
+    else if (in->SvgaFormat == SVGA3D_BUFFER || (in->SurfaceFlags & (SVGA3D_SURFACE_BIND_VERTEX_BUFFER |
+             SVGA3D_SURFACE_BIND_INDEX_BUFFER | SVGA3D_SURFACE_BIND_CONSTANT_BUFFER)))
+        r->Dimension = D3D10DDIRESOURCE_BUFFER;
+    if (r->Dimension == D3D10DDIRESOURCE_BUFFER) {
+        r->Bb = 1;
+        r->Format = DXGI_FORMAT_UNKNOWN;
+    }
+    if (in->SurfaceFlags & SVGA3D_SURFACE_BIND_RENDER_TARGET)
+        r->BindFlags |= D3D10_DDI_BIND_RENDER_TARGET;
+    if (in->SurfaceFlags & SVGA3D_SURFACE_BIND_SHADER_RESOURCE)
+        r->BindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
+    if (in->SurfaceFlags & SVGA3D_SURFACE_BIND_DEPTH_STENCIL)
+        r->BindFlags |= D3D10_DDI_BIND_DEPTH_STENCIL;
+    SVU_LOG_FEW(40, "OpenResource a%x type %u %ux%u svga fmt %u dim %u flags 0x%x\n", r->hAlloc, in->Type,
+                in->Width, in->Height, in->SvgaFormat, r->Dimension, (UINT)in->SurfaceFlags);
 }
 
 static void APIENTRY resource_copy_region(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hDst, UINT dstSub,
@@ -2619,11 +2691,16 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
         /*
          * Flip (Windows 11's DWM): the back buffer itself becomes the scan-out
          * surface. Read the GPU copy back into its own allocation (its MOB
-         * lives in VRAM); the kernel then points the screen object at it in
-         * DxgkDdiSetVidPnSourceAddress.
+         * lives in VRAM); the KMD copies that to the screen once it has landed.
          */
         SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
         ref_sid(d, &rb->sid, src, TRUE);
+        /*
+         * dxgkrnl doesn't hand a WDDM 1.1 driver these flips (no Present with
+         * Flags.Flip, no SetVidPnSourceAddress), so tell the KMD which
+         * allocation is the new front buffer.
+         */
+        ref_sid(d, (UINT32 *)cmd(d, SVK_UCMD_FLIP, sizeof(UINT32)), src, FALSE);
         svu_flush_why(8, d);
         ZeroMemory(&cb, sizeof(cb));
         cb.hSrcAllocation = src->hAlloc;
@@ -2808,6 +2885,7 @@ void svu_device_funcs(SVU_DEVICE *d, D3D11DDI_DEVICEFUNCS *f)
     f->pfnCheckCounterInfo = check_counter_info;
     f->pfnCreateResource = create_resource;
     f->pfnDestroyResource = destroy_resource;
+    f->pfnOpenResource = open_resource;
     f->pfnResourceCopy = resource_copy;
     f->pfnStagingResourceMap = resource_map;
     f->pfnStagingResourceUnmap = resource_unmap;

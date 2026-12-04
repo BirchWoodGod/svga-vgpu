@@ -349,12 +349,8 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
         case SVK_OP_NOP:
             break;
         case SVK_OP_DXSTREAM:
-            /* a readback into the scanned-out VRAM (Windows 11's DWM): refresh
-               the screen once this buffer has run (vsync tick, driver.c) */
-            if (svk_execute_dx(a, (const SVK_DXSTREAM_HDR *)h)) {
-                a->DirtyFence = a->LastSubmittedFence;
-                InterlockedExchange(&a->ScreenDirty, 1);
-            }
+            /* DWM's flips reach the screen through SVK_UCMD_FLIP (dx.c, hw.c) */
+            svk_execute_dx(a, (const SVK_DXSTREAM_HDR *)h);
             break;
         case SVK_OP_BLT:
         case SVK_OP_COLORFILL: {

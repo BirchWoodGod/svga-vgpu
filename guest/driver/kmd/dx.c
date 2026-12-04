@@ -385,8 +385,30 @@ static void upload_shader(SVK_ADAPTER *a, SVK_CONTEXT *ctx, const SVK_UCMD_SHADE
     /* the shader memory and MOB go with the context (svk_dx_destroy_context) */
 }
 
-/* returns whether the stream references memory of the scanned-out primary */
-BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
+/* SVK_UCMD_FLIP: the allocation with surface id `sid` is DWM's new front buffer */
+static void queue_flip(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h, ULONG sid)
+{
+    const SVK_DXREF *refs = (const SVK_DXREF *)(h + 1);
+    ULONG i;
+    if (!g_svk_win8_or_later)
+        return;
+    for (i = 0; i < h->NumRefs; i++) {
+        const SVK_ALLOCATION *al = refs[i].Alloc;
+        if (al == NULL || al->Sid != sid || refs[i].Address == 0)
+            continue;
+        if (al->Info.Width < a->CurWidth || al->Info.Height < a->CurHeight || al->Info.Pitch == 0 ||
+            al->Info.Bpp != 32) {
+            SVK_LOG_FEW(10, "flip: %ux%u pitch %u bpp %u doesn't fit the %ux%u screen\n", al->Info.Width,
+                        al->Info.Height, al->Info.Pitch, al->Info.Bpp, a->CurWidth, a->CurHeight);
+            return;
+        }
+        svk_flip_queue(a, refs[i].Address, al->Info.Pitch, a->LastSubmittedFence);
+        return;
+    }
+    SVK_LOG_FEW(10, "flip: sid %u not in the allocation list\n", sid);
+}
+
+void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
 {
     SVK_CONTEXT *ctx = h->Context;
     const SVK_DXREF *refs = (const SVK_DXREF *)(h + 1);
@@ -396,17 +418,11 @@ BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
     ULONG i, off, start;
     NTSTATUS st;
 
-    BOOLEAN scanout = FALSE;
-    ULONGLONG pBeg = a->PrimaryAddress, pEnd = pBeg + (ULONGLONG)a->CurPitch * a->CurHeight;
-
     if (ctx == NULL || ctx->Cid == SVGA3D_INVALID_ID)
-        return FALSE;
+        return;
 
     /* 1. surfaces at their current addresses */
     for (i = 0; i < h->NumRefs; i++) {
-        if (a->PrimaryValid && refs[i].Alloc && refs[i].Address &&
-            refs[i].Address < pEnd && refs[i].Address + refs[i].Alloc->Info.Size > pBeg)
-            scanout = TRUE;
         if (refs[i].Alloc && refs[i].Alloc->Info.Type == SVK_ALLOC_GENERIC)
             bind_surface(&c, refs[i].Alloc, refs[i].Address);
         if (c.Used > c.Cap - 128)
@@ -429,6 +445,8 @@ BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
             }
             if (ch->id == SVK_UCMD_SHADER && ch->size >= sizeof(SVK_UCMD_SHADER_BODY))
                 upload_shader(a, ctx, (const SVK_UCMD_SHADER_BODY *)(ch + 1));
+            if (ch->id == SVK_UCMD_FLIP && ch->size >= sizeof(ULONG))
+                queue_flip(a, h, *(const ULONG UNALIGNED *)(ch + 1));
             start = off + len;
         }
         off += len;
@@ -442,5 +460,4 @@ BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
                           err + sizeof(*bad) <= h->CmdBytes - start ? bad->id : 0);
         }
     }
-    return scanout;
 }

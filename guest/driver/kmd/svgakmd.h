@@ -30,6 +30,7 @@
  */
 void svk_log(const char *fmt, ...);
 extern BOOLEAN g_svk_debugcon;
+extern BOOLEAN g_svk_win8_or_later;   /* driver.c */
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
 /* the first few times per call site only (noisy per-object logs) */
@@ -185,6 +186,14 @@ typedef struct _SVK_CBSLOT {
     UINT Fence;                  /* scheduler fence to report when this buffer is done (0: none) */
 } SVK_CBSLOT;
 
+/* a flip from the UMD: shown once LastCompletedFence reaches Fence */
+#define SVK_MAX_FLIPS 8
+typedef struct _SVK_FLIP {
+    ULONGLONG Address;
+    ULONG Pitch;
+    UINT Fence;
+} SVK_FLIP;
+
 typedef struct _SVK_ADAPTER {
     PDEVICE_OBJECT Pdo;
     DXGKRNL_INTERFACE Dxgk;
@@ -226,9 +235,22 @@ typedef struct _SVK_ADAPTER {
     ULONGLONG PrimaryAddress;    /* segment address of the visible primary */
     BOOLEAN PrimaryValid;
     BOOLEAN ScanoutIsD3D;        /* scan-out is a flipped D3D surface (DWM): refreshed at vsync */
-    volatile LONG ScreenDirty;   /* GPU work wrote the scan-out since the last refresh (vsync tick re-blits) */
-    volatile UINT DirtyFence;    /* ...in the DMA buffer with this fence: re-blit once it completed */
     ULONG VsyncTicks;
+    /*
+     * The screen object has no backing store: vmvga keeps its own copy, filled
+     * by BLIT_GMRFB_TO_SCREEN from whatever VRAM the GMRFB points at (hw.c).
+     * ScreenLock keeps each GMRFB definition together with its blit.
+     */
+    KSPIN_LOCK ScreenLock;
+    ULONGLONG ShowAddress;       /* segment address the screen is refreshed from */
+    ULONG ShowPitch;
+    ULONGLONG GmrfbOffset;       /* GMRFB as last defined (VRAM offset, pitch) */
+    ULONG GmrfbPitch;
+    BOOLEAN GmrfbValid;
+    SVK_FLIP Flips[SVK_MAX_FLIPS]; /* UMD flips (SVK_UCMD_FLIP) waiting for their DMA buffer */
+    ULONG FlipFirst, FlipCount;
+    volatile LONG StFlips, StFlipsShown, StPresPrim, StRefresh;   /* screen statistics */
+    ULONG StTick;
 
     /* Scheduler state */
     volatile UINT LastSubmittedFence;
@@ -315,6 +337,10 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
                          ULONG pitch, ULONGLONG vramOffset);
 void svk_screen_blank(SVK_ADAPTER *a, BOOLEAN blank);
 void svk_update_rect(SVK_ADAPTER *a, LONG x, LONG y, LONG w, LONG h);
+void svk_screen_refresh(SVK_ADAPTER *a);
+void svk_flip_queue(SVK_ADAPTER *a, ULONGLONG address, ULONG pitch, UINT fence);
+void svk_flip_show(SVK_ADAPTER *a);
+void svk_screen_paging(SVK_ADAPTER *a, ULONGLONG src, ULONGLONG dst, ULONGLONG size);
 void svk_vga_mode(SVK_ADAPTER *a);
 
 /* ------------------------------------------------------------------ */
@@ -336,7 +362,7 @@ NTSTATUS svk_dx_create_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
 void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
 NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
 void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
-BOOLEAN svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
+void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
 NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg);
 void svk_gb_shutdown(SVK_ADAPTER *a);
 
