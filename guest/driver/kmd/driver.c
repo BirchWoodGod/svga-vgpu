@@ -8,6 +8,12 @@
 #include "svgakmd.h"
 
 BOOLEAN g_svk_win8_or_later;   /* set in DriverEntry (RtlGetVersion) */
+BOOLEAN g_svk_wddm12;          /* registered with the WDDM 1.2 (Windows 8) interface */
+#ifdef SVK_CDD_INTEROP
+static const BOOLEAN g_svk_cdd_interop = TRUE;   /* experiment: CDD-DWM interop instead of GDI acceleration */
+#else
+static const BOOLEAN g_svk_cdd_interop = FALSE;
+#endif
 #include "svga3d_reg.h"
 #include <acpiioct.h>
 #include <stdarg.h>
@@ -126,9 +132,11 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
     ULONG fb, fbStart;
 
     UNREFERENCED_PARAMETER(DxgkStartInfo);
-    SVK_LOG("StartDevice at %lu ms since boot (interface size %u version %u)\n",
+    SVK_LOG("StartDevice at %lu ms since boot (interface size %u version 0x%x)\n",
             (ULONG)(KeQueryInterruptTime() / 10000), DxgkInterface->Size, DxgkInterface->Version);
-    a->Dxgk = *DxgkInterface;
+    /* built with the Windows 8 headers: Windows 7's DXGKRNL_INTERFACE is shorter */
+    RtlZeroMemory(&a->Dxgk, sizeof(a->Dxgk));
+    RtlCopyMemory(&a->Dxgk, DxgkInterface, min(DxgkInterface->Size, sizeof(a->Dxgk)));
     st = a->Dxgk.DxgkCbGetDeviceInformation(a->Dxgk.DeviceHandle, &a->DeviceInfo);
     if (!NT_SUCCESS(st)) {
         SVK_LOG("StartDevice: GetDeviceInformation 0x%x\n", st);
@@ -178,15 +186,16 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
 
 static NTSTATUS APIENTRY SvkStopDevice(const PVOID MiniportDeviceContext)
 {
-    SVK_ADAPTER *a = MiniportDeviceContext;
     SVK_LOG("StopDevice\n");
+    return svk_stop_device(MiniportDeviceContext, FALSE);
+}
+
+/* StopDevice, and StopDeviceAndReleasePostDisplayOwnership (release = TRUE, wddm12.c) */
+NTSTATUS svk_stop_device(SVK_ADAPTER *a, BOOLEAN release)
+{
+    UNREFERENCED_PARAMETER(release);
     svk_log_backtrace("StopDevice");
-    if (a->VsyncInit) {
-        InterlockedExchange(&a->VsyncOn, 0);
-        InterlockedExchange(&a->VsyncTimerOn, 0);
-        KeCancelTimer(&a->VsyncTimer);
-        KeFlushQueuedDpcs();
-    }
+    svk_vsync_stop(a);
     svk_cb_drain(a);
     svk_cb_timer_stop(a);
     if (a->CbIrq && (a->Caps & SVGA_CAP_IRQMASK))
@@ -442,11 +451,12 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         ULONG ms = a->StLast ? (ULONG)((now - a->StLast) / 10000) : 0;
         a->StLast = now;
         SVK_LOG("screen t=%lu ms (+%lu): flips %ld shown %ld, vsyncs %ld, presents %ld (blt %ld), primary blts %ld, "
-                "refreshes %ld, source 0x%llx (primary 0x%llx)\n", (ULONG)(now / 10000), ms,
+                "refreshes %ld, mmio flips %ld, source 0x%llx (primary 0x%llx)\n", (ULONG)(now / 10000), ms,
                 InterlockedExchange(&a->StFlips, 0), InterlockedExchange(&a->StFlipsShown, 0),
                 InterlockedExchange(&a->StVsync, 0), InterlockedExchange(&a->StPresents, 0),
                 InterlockedExchange(&a->StPresBlt, 0), InterlockedExchange(&a->StPresPrim, 0),
-                InterlockedExchange(&a->StRefresh, 0), a->ShowAddress, a->PrimaryAddress);
+                InterlockedExchange(&a->StRefresh, 0), InterlockedExchange(&a->StMmioFlips, 0), a->ShowAddress,
+                a->PrimaryAddress);
     }
     if (!a->VsyncOn)
         return;
@@ -461,11 +471,55 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
+/*
+ * A KTIMER fires on the system clock tick (15.6 ms by default), so a 16 ms
+ * period comes out as alternating 15.6/31.2 ms: ~40 vblanks a second, and
+ * DWM composes at most once per vblank. Windows 8.1+ has high-resolution
+ * timers (ExAllocateTimer with EX_TIMER_HIGH_RESOLUTION): looked up at run
+ * time, so the driver still loads on Windows 7 (KTIMER there).
+ */
+typedef PVOID (NTAPI *SVK_EXALLOCATETIMER)(PVOID Callback, PVOID Context, ULONG Attributes);
+typedef BOOLEAN (NTAPI *SVK_EXSETTIMER)(PVOID Timer, LONGLONG DueTime, LONGLONG Period, PVOID Parameters);
+typedef BOOLEAN (NTAPI *SVK_EXCANCELTIMER)(PVOID Timer, PVOID Parameters);
+#define SVK_EX_TIMER_HIGH_RESOLUTION 0x4
+static SVK_EXSETTIMER g_svk_ex_set_timer;
+static SVK_EXCANCELTIMER g_svk_ex_cancel_timer;
+
+static VOID NTAPI svk_vsync_hrtimer(PVOID Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    svk_vsync_dpc(NULL, Context, NULL, NULL);
+}
+
+void svk_vsync_stop(SVK_ADAPTER *a)
+{
+    if (!a->VsyncInit)
+        return;
+    InterlockedExchange(&a->VsyncOn, 0);
+    InterlockedExchange(&a->VsyncTimerOn, 0);
+    if (a->VsyncHrTimer)
+        g_svk_ex_cancel_timer(a->VsyncHrTimer, NULL);
+    else
+        KeCancelTimer(&a->VsyncTimer);
+    KeFlushQueuedDpcs();
+}
+
 static void svk_vsync_enable(SVK_ADAPTER *a, BOOLEAN on)
 {
     if (!a->VsyncInit) {
+        UNICODE_STRING n1, n2, n3;
+        SVK_EXALLOCATETIMER alloc;
         KeInitializeTimer(&a->VsyncTimer);
         KeInitializeDpc(&a->VsyncDpc, svk_vsync_dpc, a);
+        RtlInitUnicodeString(&n1, L"ExAllocateTimer");
+        RtlInitUnicodeString(&n2, L"ExSetTimer");
+        RtlInitUnicodeString(&n3, L"ExCancelTimer");
+        alloc = (SVK_EXALLOCATETIMER)MmGetSystemRoutineAddress(&n1);
+        g_svk_ex_set_timer = (SVK_EXSETTIMER)MmGetSystemRoutineAddress(&n2);
+        g_svk_ex_cancel_timer = (SVK_EXCANCELTIMER)MmGetSystemRoutineAddress(&n3);
+        if (alloc && g_svk_ex_set_timer && g_svk_ex_cancel_timer)
+            a->VsyncHrTimer = alloc((PVOID)svk_vsync_hrtimer, a, SVK_EX_TIMER_HIGH_RESOLUTION);
+        SVK_LOG("vsync timer: %s\n", a->VsyncHrTimer ? "high resolution (16.67 ms)" : "KTIMER (system tick)");
         a->VsyncInit = TRUE;
     }
     /*
@@ -475,9 +529,13 @@ static void svk_vsync_enable(SVK_ADAPTER *a, BOOLEAN on)
      */
     InterlockedExchange(&a->VsyncOn, on ? 1 : 0);
     if (on && InterlockedExchange(&a->VsyncTimerOn, 1) == 0) {
-        LARGE_INTEGER due;
-        due.QuadPart = -166667;                     /* 16.7 ms, relative */
-        KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
+        if (a->VsyncHrTimer) {
+            g_svk_ex_set_timer(a->VsyncHrTimer, -166667, 166667, NULL);   /* 60 Hz, 100 ns units */
+        } else {
+            LARGE_INTEGER due;
+            due.QuadPart = -166667;                     /* 16.7 ms, relative */
+            KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
+        }
     }
 }
 
@@ -516,9 +574,12 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
     switch (pArg->Type) {
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS *caps = pArg->pOutputData;
-        if (pArg->OutputDataSize < sizeof(*caps))
+        /* Windows 7's structure ends before the WDDM 1.2 members */
+        const ULONG win7size = FIELD_OFFSET(DXGK_DRIVERCAPS, PreemptionCaps);
+        const BOOLEAN wddm12 = g_svk_wddm12 && pArg->OutputDataSize >= sizeof(*caps);
+        if (pArg->OutputDataSize < win7size)
             return STATUS_BUFFER_TOO_SMALL;
-        RtlZeroMemory(caps, sizeof(*caps));
+        RtlZeroMemory(caps, wddm12 ? sizeof(*caps) : win7size);
         caps->HighestAcceptableAddress.QuadPart = -1;
         caps->MaxAllocationListSlotId = 16;
         caps->ApertureSegmentCommitLimit = 0;
@@ -536,7 +597,28 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
            WDDM 1.0 (KMT driver version 1000) and Windows 11's DWM limits it to
            FL 9_3. Windows 7's CDD would send its GDI drawing to RenderKm, which
            doesn't draw yet, so only from Windows 8 on (its CDD sent nothing). */
-        caps->PresentationCaps.SupportKernelModeCommandBuffer = g_svk_win8_or_later;
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = g_svk_win8_or_later && !g_svk_cdd_interop;
+#ifdef SVK_GDI_ACCEL
+        if (caps->PresentationCaps.SupportKernelModeCommandBuffer) {
+            /*
+             * GDI acceleration on the CPU engine (gdi.c): 4-byte pitches,
+             * textures up to 16384, no blends/stretches within one surface
+             * (CDD uses a temporary then), no ClearType temporary needed.
+             */
+            caps->PresentationCaps.AlignmentShift = 2;
+            caps->PresentationCaps.MaxTextureWidthShift = 3;
+            caps->PresentationCaps.MaxTextureHeightShift = 3;
+            caps->PresentationCaps.NoSameBitmapAlphaBlend = 1;
+            caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
+            caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
+            caps->PresentationCaps.NoSameBitmapOverlappedAlphaBlend = 1;
+            caps->PresentationCaps.NoSameBitmapOverlappedStretchBlt = 1;
+            caps->PresentationCaps.NoTempSurfaceForClearTypeBlend = 1;
+        }
+#endif
+#ifdef SVK_CDD_INTEROP
+        caps->PresentationCaps.DriverSupportsCddDwmInterop = g_svk_cdd_interop;
+#endif
         caps->MaxQueuedFlipOnVSync = 0;
         caps->FlipCaps.Value = 0;
         caps->SchedulingCaps.Value = 0;
@@ -544,7 +626,32 @@ static NTSTATUS APIENTRY SvkQueryAdapterInfo(const HANDLE hAdapter,
         caps->MemoryManagementCaps.PagingNode = 0;
         caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         caps->WDDMVersion = DXGKDDI_WDDMv1;
-        SVK_LOG("QueryAdapterInfo DRIVERCAPS\n");
+        if (wddm12) {
+            /* without this dxgkrnl keeps treating us as WDDM 1.1 (KMT driver version 1105) */
+            caps->WDDMVersion = DXGKDDI_WDDMv1_2;
+            /*
+             * WDDM 1.2 mandatory features (wddm12.c): preemption between DMA
+             * buffers, per-engine TDR entry points, PnP stop with hand-over of
+             * the display (non-VGA), rotation without a mode change (we only
+             * have identity).
+             */
+            caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            caps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            caps->SchedulingCaps.PreemptionAware = 1;
+            caps->SchedulingCaps.MultiEngineAware = 1;   /* Patch/Submit don't use the device handle */
+            /*
+             * Windows 8 preemption needs MMIO flips on the next vsync: dxgkrnl
+             * then calls SetVidPnSourceAddress for every flip (vidpn.c) and
+             * takes the address in our CRTC_VSYNC notification as done.
+             */
+            caps->FlipCaps.FlipOnVSyncMmIo = 1;
+            /* any allocation dxgkrnl flips to is a 32-bit surface in VRAM we can scan out */
+            caps->SupportDirectFlip = TRUE;
+            caps->SupportNonVGA = TRUE;
+            caps->SupportSmoothRotation = TRUE;
+            caps->SupportPerEngineTDR = TRUE;
+        }
+        SVK_LOG("QueryAdapterInfo DRIVERCAPS (size %u, WDDM %s)\n", pArg->OutputDataSize, wddm12 ? "1.2" : "1.1");
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_QUERYSEGMENT: {
@@ -634,7 +741,12 @@ static NTSTATUS APIENTRY SvkCreateDevice(const HANDLE hAdapter, DXGKARG_CREATEDE
     d->Adapter = hAdapter;
     d->hDevice = pArg->hDevice;
     pArg->hDevice = d;
-    if (pArg->pInfo) {
+    /*
+     * pInfo shares a union with Flags: only drivers that are not
+     * MultiEngineAware fill it (WDDM 1.2 here is: the DMA buffer sizes come
+     * from CreateContext's DXGK_CONTEXTINFO instead).
+     */
+    if (!g_svk_wddm12 && pArg->pInfo) {
         pArg->pInfo->DmaBufferSize = SVK_DMA_BUFFER_SIZE;
         pArg->pInfo->DmaBufferSegmentSet = 0;
         pArg->pInfo->DmaBufferPrivateDataSize = 0;
@@ -835,6 +947,23 @@ static NTSTATUS APIENTRY SvkQueryVidPnHWCapability(const HANDLE hAdapter,
 
 DRIVER_INITIALIZE DriverEntry;
 
+/* a DWORD value in the service key (0 if missing) */
+static ULONG svk_reg_dword(PUNICODE_STRING RegistryPath, PCWSTR name)
+{
+    ULONG v = 0, def = 0;
+    RTL_QUERY_REGISTRY_TABLE q[2];
+    RtlZeroMemory(q, sizeof(q));
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    q[0].Name = (PWSTR)name;
+    q[0].EntryContext = &v;
+    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    q[0].DefaultData = &def;
+    q[0].DefaultLength = sizeof(def);
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer, q, NULL, NULL)))
+        return 0;
+    return v;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     DRIVER_INITIALIZATION_DATA d;
@@ -859,7 +988,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     svk_log_backtrace("DriverEntry");
 
     RtlZeroMemory(&d, sizeof(d));
-    d.Version = DXGKDDI_INTERFACE_VERSION_WIN7;
+    /*
+     * Windows 8 and later: the WDDM 1.2 interface. Its presents and DWM
+     * redirection differ from what Windows 8+ does for a WDDM 1.1 driver
+     * (see docs/own-driver.md). Windows 7 only knows WDDM 1.1. Registry
+     * value SvkWddm11 = 1 in the service key keeps 1.1 on Windows 8+.
+     */
+    g_svk_wddm12 = g_svk_win8_or_later && !svk_reg_dword(RegistryPath, L"SvkWddm11");
+#ifdef SVK_FORCE_WDDM11
+    g_svk_wddm12 = FALSE;                       /* test builds (KMD_DEFS=-DSVK_FORCE_WDDM11) */
+#endif
+    d.Version = g_svk_wddm12 ? DXGKDDI_INTERFACE_VERSION_WIN8 : DXGKDDI_INTERFACE_VERSION_WIN7;
+    SVK_LOG("DDI interface 0x%x (WDDM %s)\n", d.Version, g_svk_wddm12 ? "1.2" : "1.1");
 
     d.DxgkDdiAddDevice = SvkAddDevice;
     d.DxgkDdiStartDevice = SvkStartDevice;
@@ -936,6 +1076,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
        and the CCD capability query. */
     d.DxgkDdiRenderKm = SvkRender;
     d.DxgkDdiQueryVidPnHWCapability = SvkQueryVidPnHWCapability;
+
+    if (g_svk_wddm12) {
+        d.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = SvkStopDeviceAndReleasePostDisplayOwnership;
+        d.DxgkDdiSystemDisplayEnable = SvkSystemDisplayEnable;
+        d.DxgkDdiSystemDisplayWrite = SvkSystemDisplayWrite;
+        d.DxgkDdiQueryDependentEngineGroup = SvkQueryDependentEngineGroup;
+        d.DxgkDdiQueryEngineStatus = SvkQueryEngineStatus;
+        d.DxgkDdiResetEngine = SvkResetEngine;
+        d.DxgkDdiGetChildContainerId = SvkGetChildContainerId;
+    }
 
     st = DxgkInitialize(DriverObject, RegistryPath, &d);
     SVK_LOG("DxgkInitialize -> 0x%08x\n", st);

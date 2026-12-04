@@ -307,6 +307,7 @@ NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg)
         const DXGK_ALLOCATIONLIST *al = &pArg->pAllocationList[i];
         refs[i].Alloc = al->hDeviceSpecificAllocation;
         refs[i].Address = al->SegmentId ? (ULONGLONG)al->PhysicalAddress.QuadPart : 0;
+        refs[i].Write = al->WriteOperation;
     }
     RtlCopyMemory(cmds, pArg->pCommand, pArg->CommandLength);
 
@@ -503,6 +504,8 @@ BOOLEAN svk_dx_present_blt(SVK_ADAPTER *a, const SVK_CMD_BLT *c, const RECT *rec
         }
         pb->boxSrc.d = 1;
     }
+    if (dst->Info.Flags & SVK_ALLOC_F_GDI)
+        dst->HostDirty = TRUE;   /* a redirection surface: DWM samples the device's copy */
     if (dst->Info.Type != SVK_ALLOC_GENERIC && box.right > box.left) {
         /* the staging surface is read on the CPU: its memory must hold the pixels */
         SVGA3dCmdReadbackGBImagePartial *rb = put(&cb, SVGA_3D_CMD_READBACK_GB_IMAGE_PARTIAL, sizeof(*rb));
@@ -561,6 +564,9 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
     for (i = 0; i < h->NumRefs; i++) {
         if (refs[i].Alloc && refs[i].Alloc->Info.Type == SVK_ALLOC_GENERIC)
             bind_surface(&c, refs[i].Alloc, refs[i].Address);
+        /* a GDI surface the device renders into: GDI on the CPU reads it back first */
+        if (refs[i].Alloc && refs[i].Write && (refs[i].Alloc->Info.Flags & SVK_ALLOC_F_GDI))
+            refs[i].Alloc->HostDirty = TRUE;
         if (c.Used > c.Cap - 128)
             run_async(a, &c, SVGA3D_INVALID_ID);
     }
@@ -596,4 +602,70 @@ void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h)
                           err + sizeof(*bad) <= h->CmdBytes - start ? bad->id : 0);
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* GDI surfaces on the CPU engine (gdi.c)                              */
+/* ------------------------------------------------------------------ */
+
+static void image_box(SVGA3dBox *b, const SVK_ALLOCATION *al, const RECT *r)
+{
+    LONG l = 0, t = 0, rt = (LONG)al->Info.Width, bt = (LONG)al->Info.Height;
+    if (r) {
+        if (r->left > l) l = r->left;
+        if (r->top > t) t = r->top;
+        if (r->right < rt) rt = r->right;
+        if (r->bottom < bt) bt = r->bottom;
+    }
+    if (rt < l) rt = l;
+    if (bt < t) bt = t;
+    b->x = (uint32)l;
+    b->y = (uint32)t;
+    b->z = 0;
+    b->w = (uint32)(rt - l);
+    b->h = (uint32)(bt - t);
+    b->d = 1;
+}
+
+/*
+ * Before the CPU reads or writes a GDI surface's VRAM: if the device wrote it
+ * (DXGI presents, D3D rendering), read its copy back first and wait. Caller
+ * drains the queue afterwards (svk_cb_drain) before touching VRAM.
+ */
+void svk_gdi_cpu_begin(SVK_ADAPTER *a, SVK_ALLOCATION *al, ULONGLONG addr, const RECT *r)
+{
+    UCHAR buf[256];
+    SVK_CMDBUF c = { buf, 0, sizeof(buf) };
+    SVGA3dCmdReadbackGBImagePartial *rb;
+    UNREFERENCED_PARAMETER(r);
+    if (al == NULL || al->Info.Type != SVK_ALLOC_GENERIC || al->Sid == 0 || !al->HostDirty || addr == 0)
+        return;
+    bind_surface(&c, al, addr);
+    rb = put(&c, SVGA_3D_CMD_READBACK_GB_IMAGE_PARTIAL, sizeof(*rb));
+    if (rb) {
+        rb->image.sid = al->Sid;
+        image_box(&rb->box, al, NULL);     /* all of it: HostDirty is per surface */
+    }
+    run_async(a, &c, SVGA3D_INVALID_ID);
+    al->HostDirty = FALSE;
+    SVK_LOG_FEW(20, "gdi: read back sid %u %ux%u for the CPU\n", al->Sid, al->Info.Width, al->Info.Height);
+}
+
+/* After the CPU wrote `r` of a GDI surface's VRAM: refresh the device's copy (queued). */
+void svk_gdi_cpu_end(SVK_ADAPTER *a, SVK_ALLOCATION *al, ULONGLONG addr, const RECT *r)
+{
+    UCHAR buf[256];
+    SVK_CMDBUF c = { buf, 0, sizeof(buf) };
+    SVGA3dCmdUpdateGBImage *u;
+    if (al == NULL || al->Info.Type != SVK_ALLOC_GENERIC || al->Sid == 0 || addr == 0)
+        return;
+    bind_surface(&c, al, addr);
+    u = put(&c, SVGA_3D_CMD_UPDATE_GB_IMAGE, sizeof(*u));
+    if (u) {
+        u->image.sid = al->Sid;
+        image_box(&u->box, al, r);
+        if (u->box.w == 0 || u->box.h == 0)
+            c.Used -= sizeof(SVGA3dCmdHeader) + sizeof(*u);
+    }
+    run_async(a, &c, SVGA3D_INVALID_ID);
 }

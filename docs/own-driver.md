@@ -663,6 +663,68 @@ SetRenderTargets, SetViewports, ClearRenderTargetView, IaSetTopology, VsSetShade
 Draw, DXGI Present; then ResourceCopy + StagingResourceMap/Unmap for the readback. Each maps to
 one or two SVGA3D DX commands (`svga3d_dx.h`).
 
+### WDDM 1.2, GDI surfaces, what limits DWM (2026-12-04 afternoon, `own-driver-d3d11`)
+
+Host load average 150-390 all afternoon (other agents' game runs): every rate below is depressed, and the
+emulated vblank itself only reached 22-48 a second. DWM rate = the KMD's DWM flips per second (finding 56),
+measured with the job `w11/jobs/tpl-dwm` (d3d11test in the user session: blt model, blt with `vsync`, blt
+capped at 60 (`cap`), flip model (`flip`), full screen; uptime markers in the job log, `w11/dwm.sh`).
+
+59. **WDDM 1.2 on Windows 8+ (KMD).** Built against the Windows 8 DDI headers (`DXGKDDI_INTERFACE_VERSION`
+    0x300E) and registered with `DXGKDDI_INTERFACE_VERSION_WIN8` only on Windows 8+ (RtlGetVersion);
+    Windows 7 keeps `DXGKDDI_INTERFACE_VERSION_WIN7` and the Windows 7-sized `DXGK_DRIVERCAPS` (528 bytes
+    there, 544 with WDDM 1.2) and `DXGKRNL_INTERFACE` (copied by its `Size`). Service value `SvkWddm11 = 1`
+    (or `KMD_DEFS=-DSVK_FORCE_WDDM11`) keeps 1.1. What dxgkrnl needed, from the WDDM 1.2 feature pages
+    (mandatory: preemption, per-engine TDR, PnP stop with display hand-over, rotation, container id):
+    `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` (legacy SVGA framebuffer in the current mode, black),
+    `DxgkDdiSystemDisplayEnable/Write` (bugcheck screen into that framebuffer), `QueryDependentEngineGroup`,
+    `QueryEngineStatus`, `ResetEngine` (fails: dxgkrnl falls back to an adapter reset), `GetChildContainerId`;
+    caps `PreemptionCaps` = DMA buffer boundary, `SchedulingCaps.PreemptionAware` + `MultiEngineAware`,
+    `FlipCaps.FlipOnVSyncMmIo`, `SupportNonVGA`, `SupportSmoothRotation`, `SupportPerEngineTDR`,
+    `SupportDirectFlip`, and **`WDDMVersion = DXGKDDI_WDDMv1_2`**: without that last one dxgkrnl accepted the
+    Windows 8 interface but still reported KMT driver version 1105 (1.1); with it 1200. Two bugs on the way:
+    `DXGKARG_CREATEDEVICE.pInfo` shares a union with `Flags` and must not be written by a MultiEngineAware
+    driver (bugcheck 0x3B in SvkCreateDevice, caught with a hardware breakpoint on KeBugCheckEx through
+    QEMU's gdbstub, `w11/tools/bugcheck-catch.sh`); MMIO flips come through `SetVidPnSourceAddress` (fast
+    path: no new screen object, shown from the next vblank). The D3D11 runtime keeps using our 11.0 DDI
+    (OpenAdapter10_2 interface 0xb0011, CreateDevice 0xb000b); no D3D11.1 DDI was needed. Desktop, DWM,
+    d3d11test (readback exact) all fine. **DWM's own flips still don't reach the KMD** (no Present with Flip,
+    no MMIO SetVidPnSourceAddress: the UMD's SVK_UCMD_FLIP stays the way the screen learns of them).
+    **It does not change the blt-model redirection**: d3d11test's presents still go to a CPU staging
+    surface (`Present: dst type 3`), DWM rate 3 a second (app 57/s) at load 200-390.
+60. **Vblank timer.** A 16 ms KTIMER fires on the 15.6 ms clock tick (alternating 15.6/31.2 ms, ~40 Hz on an
+    idle guest). Windows 8.1+ now uses a high-resolution `ExAllocateTimer(EX_TIMER_HIGH_RESOLUTION)` timer
+    (16.67 ms period), looked up with MmGetSystemRoutineAddress so Windows 7 still loads the driver (KTIMER
+    there). Under this host load the guest still only got 22-48 ticks a second, so its effect isn't
+    measurable today.
+61. **The staging redirection was ours: GDI surfaces.** The KMD refused
+    `D3DKMDT_STANDARDALLOCATION_GDISURFACE` (28 refusals per boot, logged as "type 4"). With GDI hardware
+    acceleration claimed (`SupportKernelModeCommandBuffer`, finding 40), that makes Windows keep every window's
+    redirection bitmap in system memory, so DXGI presents a windowed blt-model swap chain into a CPU staging
+    surface. `kmd/gdi.c` (build with `KMD_DEFS=-DSVK_GDI_ACCEL`, off by default) implements GDI surfaces:
+    `TEXTURE` = a guest-backed B8G8R8A8 surface over its VRAM that DWM opens and DXGI presents into on the
+    device, staging/lookup surfaces = linear VRAM, and DxgkDdiRenderKm's operations (bit blt with ROP3, colour
+    fill, alpha blend, stretch/transparent blt, ClearType blend per the formula in Microsoft's
+    `DXGK_GDIARG_CLEARTYPEBLEND` remarks) on the CPU engine, with the device copy refreshed after CPU writes
+    (UPDATE_GB_IMAGE) and read back before them when the device wrote it. Result: presents go to the window's
+    texture on the device (`dst type 4 656x519`), d3d11test runs 244 fps instead of 107, **but DWM still
+    composed it 8 times a second**, and the desktop wallpaper/icons and a console window's contents were
+    missing (only 14 RenderKm operations in a whole boot: GDI's drawing for those windows goes some other
+    way). Kept in the tree, gated off. Tried also: `DriverSupportsCddDwmInterop` instead of GDI acceleration
+    (`-DSVK_CDD_INTEROP`): no GDI surfaces asked for, presents still to staging, DWM 9/s.
+62. **What limits DWM is not the GPU or the redirection.** Same boot, WDDM 1.2, load 220-330:
+    blt model unpaced (app 55 fps) DWM 3.3/s; blt with `vsync` (app 15 fps) 7.3/s; blt capped (app 40 fps)
+    2.8/s; **flip model (app 14 fps) 13.3/s, i.e. DWM composes every frame the app hands it**; earlier boots
+    the same (baseline WDDM 1.1: blt app 110/s DWM 8/s, flip app 34/s DWM 27-31/s; GDI textures: app 244/s
+    DWM 8/s). A light, paced blt-model app gets no more compositions than a flooding one, and moving the
+    redirection to the device didn't help either, so it is neither queue contention nor the CPU copy. DWM picks
+    up a blt-model window's updates at a few per second by some mechanism we don't serve yet (candidates:
+    dxgkrnl's present-history / dirty-region notification for redirected blt presents, which may depend on
+    present completion the way DWM's flips depend on vblank addresses). **Flip-model windows already go to
+    DWM directly** and are shown at the app's rate, bounded by the emulated vblank (22-48/s under this load).
+    Windows 7 is unaffected: Blood Gulch (host + joiner in the VM, Win11 VM running alongside, load 146-224)
+    host 27.6 fps, joiner 39.4 fps over ~45 s, KMD on the WDDM 1.1 interface.
+
 ## Open questions
 
 - Windows 7 runs the desktop without a user-mode driver (GDI through CDD only), with

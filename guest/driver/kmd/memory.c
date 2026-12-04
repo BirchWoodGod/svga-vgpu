@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "svgakmd.h"
+#include "svga3d_reg.h"
 
 #define SVK_PAGING_BUFFER_SIZE (64 * 1024)
 
@@ -85,6 +86,58 @@ NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
         p->Pitch = p->Width * 4;
         break;
     }
+    case D3DKMDT_STANDARDALLOCATION_GDISURFACE: {
+        /*
+         * Windows 8+ with GDI acceleration (gdi.c). TEXTURE: a window's
+         * redirection surface; DWM opens it as a texture and DXGI presents
+         * into it, so it is a guest-backed B8G8R8A8 surface over its VRAM.
+         * Staging and lookup surfaces are linear VRAM the CPU engine uses.
+         * EXISTINGSYSMEM needs an aperture segment (system pages): not here.
+         */
+        D3DKMDT_GDISURFACEDATA *p = pArg->pCreateGdiSurfaceData;
+        static LONG logged;
+        if (InterlockedIncrement(&logged) <= 40)
+            SVK_LOG("GetStandardAllocationDriverData: GDI surface type %d %ux%u format %d\n", (int)p->Type, p->Width,
+                    p->Height, (int)p->Format);
+#ifndef SVK_GDI_ACCEL
+        /*
+         * Off by default: with it the redirection surfaces are textures and
+         * DXGI presents into them on the device, but DWM still composed a
+         * 240 fps blt-model window ~8 times a second, and the desktop
+         * wallpaper and icons went missing (docs/own-driver.md finding 61).
+         */
+        return STATUS_NOT_SUPPORTED;
+#endif
+        if (!g_svk_win8_or_later || p->Width == 0 || p->Height == 0)
+            return STATUS_NOT_SUPPORTED;
+        info.Width = p->Width;
+        info.Height = p->Height;
+        info.Format = p->Format;
+        info.Bpp = p->Format == D3DDDIFMT_A8 ? 8 : 32;
+        info.Flags = SVK_ALLOC_F_GDI;
+        switch (p->Type) {
+        case D3DKMDT_GDISURFACE_TEXTURE:
+            info.Type = SVK_ALLOC_GENERIC;
+            info.SvgaFormat = SVGA3D_B8G8R8A8_UNORM;
+            info.SurfaceFlags = SVGA3D_SURFACE_BIND_SHADER_RESOURCE | SVGA3D_SURFACE_BIND_RENDER_TARGET |
+                                SVGA3D_SURFACE_HINT_RENDERTARGET;
+            info.Depth = info.MipLevels = info.ArraySize = info.SampleCount = 1;
+            info.Flags |= SVK_ALLOC_F_SHARED | SVK_ALLOC_F_NOCPU;
+            break;
+        case D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE:
+        case D3DKMDT_GDISURFACE_STAGING:
+        case D3DKMDT_GDISURFACE_LOOKUPTABLE:
+            info.Type = SVK_ALLOC_GDI;
+            break;
+        default:
+            return STATUS_NOT_SUPPORTED;
+        }
+        /* packed rows: a guest-backed surface's memory layout (AlignmentShift = 2) */
+        info.Pitch = (info.Width * info.Bpp / 8 + 3) & ~3u;
+        info.Size = info.Pitch * info.Height;
+        p->Pitch = info.Pitch;
+        goto have_info;
+    }
     default:
         SVK_LOG("GetStandardAllocationDriverData: type %d not supported\n",
                 (int)pArg->StandardAllocationType);
@@ -92,7 +145,7 @@ NTSTATUS APIENTRY SvkGetStandardAllocationDriverData(const HANDLE hAdapter,
     }
     info.Pitch = info.Width * 4;
     info.Size = info.Pitch * info.Height;
-
+have_info:
     pArg->ResourcePrivateDriverDataSize = 0;
     if (pArg->pAllocationPrivateDriverData == NULL) {
         pArg->AllocationPrivateDriverDataSize = sizeof(SVK_ALLOC_INFO);

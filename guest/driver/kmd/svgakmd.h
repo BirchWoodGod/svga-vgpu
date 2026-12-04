@@ -31,6 +31,7 @@
 void svk_log(const char *fmt, ...);
 extern BOOLEAN g_svk_debugcon;
 extern BOOLEAN g_svk_win8_or_later;   /* driver.c */
+extern BOOLEAN g_svk_wddm12;          /* driver.c: WDDM 1.2 interface (Windows 8+) */
 
 #define SVK_LOG(...) svk_log(__VA_ARGS__)
 /* the first few times per call site only (noisy per-object logs) */
@@ -89,6 +90,7 @@ typedef struct _SVK_ALLOCATION {
     ULONG Sid;
     ULONG MobId;
     ULONGLONG BoundAddress;      /* VRAM address the MOB covers now, 0 = none */
+    BOOLEAN HostDirty;           /* SVK_ALLOC_F_GDI: the device's copy is newer than VRAM */
 } SVK_ALLOCATION;
 
 /* ------------------------------------------------------------------ */
@@ -107,6 +109,7 @@ enum {
     SVK_OP_BLT,
     SVK_OP_COLORFILL,
     SVK_OP_DXSTREAM,     /* from DxgkDdiRender: SVK_DXSTREAM_HDR + SVGA3D commands */
+    SVK_OP_GDI,          /* from DxgkDdiRenderKm: SVK_CMD_GDI (gdi.c) */
 };
 
 
@@ -131,6 +134,7 @@ typedef struct _SVK_CMD_HDR {
 typedef struct _SVK_DXREF {
     SVK_ALLOCATION *Alloc;
     ULONGLONG Address;           /* segment address (Render: last known, Patch: actual) */
+    ULONG Write;                 /* DXGK_ALLOCATIONLIST.WriteOperation */
 } SVK_DXREF;
 
 typedef struct _SVK_DXSTREAM_HDR {
@@ -253,7 +257,7 @@ typedef struct _SVK_ADAPTER {
     SVK_FLIP Flips[SVK_MAX_FLIPS]; /* UMD flips (SVK_UCMD_FLIP) waiting for their DMA buffer */
     ULONG FlipFirst, FlipCount;
     volatile LONG StFlips, StFlipsShown, StPresPrim, StRefresh;   /* screen statistics */
-    volatile LONG StVsync, StPresents, StPresBlt;
+    volatile LONG StVsync, StPresents, StPresBlt, StMmioFlips;
     ULONG StTick;
     ULONGLONG StLast;
 
@@ -289,8 +293,11 @@ typedef struct _SVK_ADAPTER {
     KTIMER VsyncTimer;
     KDPC VsyncDpc;
     BOOLEAN VsyncInit;
+    PVOID VsyncHrTimer;          /* Windows 8.1+: high-resolution EX_TIMER (driver.c) */
     volatile LONG VsyncOn;
     volatile LONG VsyncTimerOn;
+    /* bugcheck screen (wddm12.c): legacy framebuffer layout */
+    ULONG SysFbOffset, SysFbPitch, SysFbWidth, SysFbHeight;
 } SVK_ADAPTER;
 
 #define SVK_DEVICE_MAGIC  0x44564b53   /* 'SKVD' */
@@ -325,6 +332,33 @@ typedef struct _SVK_SHADER_MOB {
 
 ULONG svk_id_get(SVK_ADAPTER *a, ULONG *map, ULONG max);
 void svk_id_put(SVK_ADAPTER *a, ULONG *map, ULONG max, ULONG id);
+
+/* driver.c */
+NTSTATUS svk_stop_device(SVK_ADAPTER *a, BOOLEAN release);
+void svk_vsync_stop(SVK_ADAPTER *a);
+
+/* wddm12.c: WDDM 1.2 entry points (Windows 8 and later) */
+DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP SvkStopDeviceAndReleasePostDisplayOwnership;
+DXGKDDI_SYSTEM_DISPLAY_ENABLE SvkSystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE SvkSystemDisplayWrite;
+DXGKDDI_QUERYDEPENDENTENGINEGROUP SvkQueryDependentEngineGroup;
+DXGKDDI_QUERYENGINESTATUS SvkQueryEngineStatus;
+DXGKDDI_RESETENGINE SvkResetEngine;
+DXGKDDI_GET_CHILD_CONTAINER_ID SvkGetChildContainerId;
+
+/* gdi.c: GDI hardware acceleration (RenderKm) on the CPU engine */
+#define SVK_GDI_REFS 4
+typedef struct _SVK_CMD_GDI {
+    SVK_CMD_HDR Hdr;             /* Op = SVK_OP_GDI, Size = all, sub-rects follow */
+    DXGK_RENDERKM_COMMAND Cmd;   /* pSubRects not valid here: the rects follow */
+    SVK_SURF_REF Ref[SVK_GDI_REFS]; /* by role: 0 dst, 1 src, 2 alpha (ClearType), 3 gamma table */
+    ULONG NumRects;
+} SVK_CMD_GDI;
+NTSTATUS svk_gdi_render(SVK_ADAPTER *a, DXGKARG_RENDER *pArg);
+void svk_gdi_execute(SVK_ADAPTER *a, const SVK_CMD_GDI *c);
+void svk_gdi_cpu_begin(SVK_ADAPTER *a, SVK_ALLOCATION *al, ULONGLONG addr, const RECT *r);
+void svk_gdi_cpu_end(SVK_ADAPTER *a, SVK_ALLOCATION *al, ULONGLONG addr, const RECT *r);
+void svk_gdi_resolve(SVK_CMD_GDI *c, const DXGK_ALLOCATIONLIST *list, UINT n);
 
 /* Segment ids (1-based in DXGK). */
 #define SVK_SEGMENT_VRAM 1

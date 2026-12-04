@@ -51,14 +51,23 @@ int main(void)
 	 * window swap chain fails unless session 0 happened to get the console's
 	 * display device at boot.
 	 */
-	int fs = 0, off = 0;
+	/* "d3d11test flip": windowed flip-model swap chain (FLIP_SEQUENTIAL, 2 buffers): DWM composes the buffers itself */
+	/* "vsync": Present(1, 0) instead of Present(0, 0); "cap": at most ~60 frames a second (Sleep) */
+	int fs = 0, off = 0, flip = 0, vsync = 0, cap = 0;
 	for (; cl && *cl; cl++) {
+		if (cl[0] == ' ' && cl[1] == 'v' && cl[2] == 's' && cl[3] == 'y')
+			vsync = 1;
+		if (cl[0] == ' ' && cl[1] == 'c' && cl[2] == 'a' && cl[3] == 'p')
+			cap = 1;
+		if (cl[0] == ' ' && cl[1] == 'f' && cl[2] == 'l' && cl[3] == 'i' && cl[4] == 'p')
+			flip = 1;
 		if (cl[0] == ' ' && cl[1] == 'f' && cl[2] == 's')
 			fs = 1;
 		if (cl[0] == ' ' && cl[1] == 'o' && cl[2] == 'f' && cl[3] == 'f')
 			off = 1;
 	}
-	printf("d3d11test (%d-bit)%s\n", (int)sizeof(void *) * 8, fs ? " full screen" : off ? " offscreen" : "");
+	printf("d3d11test (%d-bit)%s%s%s\n", (int)sizeof(void *) * 8,
+	       fs ? " full screen" : off ? " offscreen" : flip ? " flip model" : "", vsync ? " vsync" : "", cap ? " cap60" : "");
 	HWND w = off ? 0 : make_window(L"d3d11test", 640, 480);
 	d.W = 640;
 	d.H = 480;
@@ -68,6 +77,10 @@ int main(void)
 	d.Count = fs ? 2 : 1;
 	d.Wnd = w;
 	d.Windowed = !fs;
+	if (flip && !fs) {
+		d.Count = 2;
+		d.Swap = 3; /* DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL */
+	}
 	if (fs) {
 		d.W = 1024;
 		d.H = 768;
@@ -132,7 +145,11 @@ int main(void)
 
 	static const float red[4] = {1, 0, 0, 1};
 	VP vp = {0, 0, (float)d.W, (float)d.H, 0, 1};
-	DWORD t0 = GetTickCount(), frames = 0;
+	/* DXGI_FRAME_STATISTICS: PresentCount, PresentRefreshCount, SyncRefreshCount, SyncQPCTime, SyncGPUTime */
+	typedef struct { UINT Present, PresentRefresh, SyncRefresh; long long Qpc, Gpu; } FSTAT;
+	FSTAT fs0 = {0}, fs1 = {0};
+	HRESULT fsh0 = 1, fsh1 = 1;
+	DWORD t0 = GetTickCount(), frames = 0, tf0 = 0;
 	HRESULT phr = 0;
 	int read = 0;
 	while (GetTickCount() - t0 < 20000) {
@@ -171,12 +188,29 @@ int main(void)
 					VT(ctx, 15, void(STDM *)(void *, void *, UINT))(ctx, st, 0);
 			}
 		} else
-			phr = VT(sc, 8, HRESULT(STDM *)(void *, UINT, UINT))(sc, 0, 0);
+			phr = VT(sc, 8, HRESULT(STDM *)(void *, UINT, UINT))(sc, vsync ? 1 : 0, 0);
+		if (cap) {
+			DWORD due = t0 + (frames + 1) * 50 / 3; /* 16.7 ms a frame */
+			DWORD now = GetTickCount();
+			if ((int)(due - now) > 0)
+				Sleep(due - now);
+		}
 		if (phr)
 			break;
 		frames++;
+		if (sc && frames == 60) {
+			fsh0 = VT(sc, 16, HRESULT(STDM *)(void *, FSTAT *))(sc, &fs0); /* GetFrameStatistics */
+			tf0 = GetTickCount();
+		}
 	}
 	printf("frames=%u in %u ms, last Present hr=0x%x\n", frames, GetTickCount() - t0, (UINT)phr);
+	if (sc && tf0) {
+		DWORD ms = GetTickCount() - tf0;
+		fsh1 = VT(sc, 16, HRESULT(STDM *)(void *, FSTAT *))(sc, &fs1);
+		printf("frame statistics hr=0x%x/0x%x: presents shown %u, vblanks %u in %u ms (%.1f shown/s)\n", (UINT)fsh0,
+		       (UINT)fsh1, fs1.Present - fs0.Present, fs1.SyncRefresh - fs0.SyncRefresh, ms,
+		       ms ? (fs1.Present - fs0.Present) * 1000.0 / ms : 0.0);
+	}
 	if (fs) {
 		BOOL on = 0;
 		VT(sc, 11, HRESULT(STDM *)(void *, BOOL *, void **))(sc, &on, 0);

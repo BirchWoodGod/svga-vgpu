@@ -376,6 +376,26 @@ NTSTATUS APIENTRY SvkSetVidPnSourceAddress(const HANDLE hAdapter,
     }
     if (w == 0 || h == 0)
         return STATUS_INVALID_PARAMETER;
+    /*
+     * WDDM 1.2 MMIO flip (FlipOnVSyncMmIo): dxgkrnl calls this when a flip's
+     * DMA buffer has run, so the buffer's VRAM already holds the picture (the
+     * UMD reads flipped buffers back). Same mode: no new screen object, just
+     * show that address from the next vsync tick on; the tick's CRTC_VSYNC
+     * notification carries it (PrimaryAddress), which completes the flip.
+     */
+    if (g_svk_wddm12 && !pArg->Flags.ModeChange && (pArg->Flags.FlipOnNextVSync || pArg->Flags.FlipImmediate) &&
+        a->ScreenDefined && w == a->CurWidth && h == a->CurHeight &&
+        addr >= (ULONGLONG)a->VramPhys.QuadPart &&
+        addr + (ULONGLONG)pitch * h <= (ULONGLONG)a->VramPhys.QuadPart + a->VramSize) {
+        SVK_LOG_FEW(10, "SetVidPnSourceAddress flip: 0x%llx pitch %u flags 0x%x alloc type %u\n", addr, pitch,
+                    pArg->Flags.Value, alloc && alloc->Info.Magic == SVK_ALLOC_MAGIC ? alloc->Info.Type : 99);
+        svk_flip_queue(a, addr, pitch, a->LastCompletedFence);
+        InterlockedDecrement(&a->StFlips);
+        InterlockedIncrement(&a->StMmioFlips);
+        a->PrimaryAddress = addr;
+        a->PrimaryValid = TRUE;
+        return STATUS_SUCCESS;
+    }
     if (addr < (ULONGLONG)a->VramPhys.QuadPart ||
         addr + (ULONGLONG)pitch * h > (ULONGLONG)a->VramPhys.QuadPart + a->VramSize) {
         SVK_LOG("SetVidPnSourceAddress: 0x%llx outside VRAM\n", addr);

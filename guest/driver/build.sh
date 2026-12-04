@@ -41,7 +41,7 @@ cflags=(
     -Wno-ignored-attributes -Wno-microsoft-enum-forward-reference
     -D_AMD64_ -DAMD64 -D_WIN64 -D_KERNEL_MODE
     -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601
-    -DDXGKDDI_INTERFACE_VERSION=0x2005 -DPOOL_NX_OPTOUT=1 -DNT_INLINE_GET_CURRENT_IRQL ${KMD_DEFS:-}
+    -DDXGKDDI_INTERFACE_VERSION=0x300E -DPOOL_NX_OPTOUT=1 -DNT_INLINE_GET_CURRENT_IRQL ${KMD_DEFS:-}
     /I"$here/include" /I"$here/include/svga" -imsvc "$ci/km/crt" -imsvc "$ci/km" -imsvc "$ci/wshared" -imsvc "$ci/sshared"
 )
 objs=()

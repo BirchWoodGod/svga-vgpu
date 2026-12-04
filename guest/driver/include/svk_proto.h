@@ -18,6 +18,7 @@ typedef enum _SVK_ALLOC_TYPE {
     SVK_ALLOC_SHADOW  = 2, /* D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE */
     SVK_ALLOC_STAGING = 3, /* D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE */
     SVK_ALLOC_GENERIC = 4, /* a D3D resource from the UMD: a guest-backed surface */
+    SVK_ALLOC_GDI     = 5, /* D3DKMDT_STANDARDALLOCATION_GDISURFACE other than TEXTURE: linear, CPU engine only */
 } SVK_ALLOC_TYPE;
 
 typedef struct _SVK_ALLOC_INFO {
@@ -44,6 +45,13 @@ typedef struct _SVK_ALLOC_INFO {
 
 #define SVK_ALLOC_F_SHARED  0x1  /* a shared resource (D3D10_DDI_RESOURCE_MISC_SHARED) */
 #define SVK_ALLOC_F_NOCPU   0x2  /* not CpuVisible (shared resources: Windows 11 wants that) */
+/*
+ * A GDI surface (GENERIC for D3DKMDT_GDISURFACE_TEXTURE: a window's redirection
+ * surface that DWM samples and DXGI presents into): GDI operations run on the
+ * CPU engine against its VRAM, the device's copy is refreshed after them and
+ * read back before them when the device wrote it (kmd/gdi.c).
+ */
+#define SVK_ALLOC_F_GDI     0x4
 
 /* Escape: UMD log line {UINT magic; char text[]} -> KMD debug port */
 #define SVK_ESCAPE_LOG  0x53564c47 /* 'SVLG' */

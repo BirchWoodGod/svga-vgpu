@@ -149,19 +149,10 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
  */
 NTSTATUS APIENTRY SvkRender(const HANDLE hContext, DXGKARG_RENDER *pArg)
 {
-    static LONG logged;
-    const UCHAR *p = pArg->pCommand, *end = p + pArg->CommandLength;
-    UNREFERENCED_PARAMETER(hContext);
-    while (p + FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) <= end) {
-        const DXGK_RENDERKM_COMMAND *c = (const DXGK_RENDERKM_COMMAND *)p;
-        if (InterlockedIncrement(&logged) <= 64)
-            SVK_LOG("RenderKm op %d size %u allocs %u\n", (int)c->OpCode, c->CommandSize,
-                    pArg->AllocationListSize);
-        if (c->CommandSize == 0)
-            break;
-        p += c->CommandSize;
-    }
-    return STATUS_SUCCESS;
+    SVK_ADAPTER *a = svk_handle_adapter(hContext);
+    if (a == NULL)
+        return STATUS_INVALID_PARAMETER;
+    return svk_gdi_render(a, pArg);     /* gdi.c */
 }
 
 /* ------------------------------------------------------------------ */
@@ -194,6 +185,8 @@ static void resolve(UCHAR *data, ULONG bytes, const DXGK_ALLOCATIONLIST *list, U
                 if (list[i].SegmentId)
                     refs[i].Address = (ULONGLONG)list[i].PhysicalAddress.QuadPart;
         }
+        if (h->Op == SVK_OP_GDI && h->Size >= sizeof(SVK_CMD_GDI))
+            svk_gdi_resolve((SVK_CMD_GDI *)h, list, n);
         if (h->Op == SVK_OP_BLT || h->Op == SVK_OP_COLORFILL) {
             SVK_CMD_BLT *c = (SVK_CMD_BLT *)h;
             if (h->Op == SVK_OP_BLT)
@@ -374,6 +367,11 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
         switch (h->Op) {
         case SVK_OP_NOP:
             break;
+        case SVK_OP_GDI:
+            if (h->Size >= sizeof(SVK_CMD_GDI) &&
+                sizeof(SVK_CMD_GDI) + ((const SVK_CMD_GDI *)h)->NumRects * sizeof(RECT) <= h->Size)
+                svk_gdi_execute(a, (const SVK_CMD_GDI *)h);
+            break;
         case SVK_OP_DXSTREAM:
             /* DWM's flips reach the screen through SVK_UCMD_FLIP (dx.c, hw.c) */
             svk_execute_dx(a, (const SVK_DXSTREAM_HDR *)h);
@@ -395,11 +393,16 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
              */
             if (h->Op == SVK_OP_BLT && svk_dx_present_blt(a, c, rects, c->NumRects))
                 break;
+            /* a GDI texture the device wrote (DXGI present) comes back to VRAM first */
+            if (h->Op == SVK_OP_BLT)
+                svk_gdi_cpu_begin(a, c->Src.Alloc, c->Src.Address, NULL);
+            svk_gdi_cpu_begin(a, c->Dst.Alloc, c->Dst.Address, NULL);
             svk_cb_drain(a);         /* the CPU reads/writes what queued commands may still touch */
             if (c->NumRects == 0)
                 exec_rect(a, c, c->DstRect);
             for (i = 0; i < c->NumRects; i++)
                 exec_rect(a, c, rects[i]);
+            svk_gdi_cpu_end(a, c->Dst.Alloc, c->Dst.Address, &c->DstRect);   /* GDI texture: refresh */
             break;
         }
         default:
@@ -425,7 +428,10 @@ NTSTATUS APIENTRY SvkSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCO
     SVK_LOG_FIRST(40, "Submit fence %u paging %u phys 0x%llx range %u-%u\n", pArg->SubmissionFenceId,
                   pArg->Flags.Paging, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart,
                   pArg->DmaBufferSubmissionStartOffset, pArg->DmaBufferSubmissionEndOffset);
-    if (!pArg->Flags.Paging) {
+    if (pArg->Flags.ContextSwitch) {
+        /* WDDM 1.2 preemption: a switch to the null context, no DMA buffer */
+        SVK_LOG_FEW(4, "Submit: context switch, fence %u\n", pArg->SubmissionFenceId);
+    } else if (!pArg->Flags.Paging) {
         ULONG size = 0;
         PUCHAR va = find_dmabuf(a, (ULONGLONG)pArg->DmaBufferPhysicalAddress.QuadPart, &size);
         if (va == NULL)
