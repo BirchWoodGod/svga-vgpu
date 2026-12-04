@@ -212,6 +212,7 @@ void svk_flip_queue(SVK_ADAPTER *a, ULONGLONG address, ULONG pitch, UINT fence)
     f->Pitch = pitch;
     f->Fence = fence;
     a->FlipCount++;
+    a->DwmFlips = TRUE;
     svk_unlock(&a->ScreenLock, irql);
     InterlockedIncrement(&a->StFlips);
 }
@@ -240,6 +241,10 @@ void svk_flip_show(SVK_ADAPTER *a)
         a->FlipCount--;
         found = TRUE;
     }
+    if (found)
+        a->PrimaryWait = 0;
+    else if (a->PrimaryWait && --a->PrimaryWait == 0)
+        found = TRUE;            /* no flip since the mode set: show the primary after all */
     if (found || a->ScanoutIsD3D)
         blit_locked(a, a->ShowAddress, a->ShowPitch, 0, 0, (LONG)a->CurWidth, (LONG)a->CurHeight);
     svk_unlock(&a->ScreenLock, irql);
@@ -304,7 +309,17 @@ NTSTATUS svk_set_scanout(SVK_ADAPTER *a, ULONG width, ULONG height,
         a->ShowAddress = (ULONGLONG)a->VramPhys.QuadPart + vramOffset;
         a->ShowPitch = pitch;
         a->FlipCount = 0;        /* flips of the old mode */
-        blit_locked(a, a->ShowAddress, pitch, 0, 0, (LONG)width, (LONG)height);
+        /*
+         * While DWM composes (Windows 8+), the GDI primary holds an old
+         * picture (dxgkrnl doesn't draw it for a WDDM 1.1 driver once DWM
+         * owns the source): after a mode change wait up to ~1 s for DWM's
+         * next flip instead of showing that. Without a flip (DWM gone) the
+         * vsync tick shows the primary then.
+         */
+        if (g_svk_win8_or_later && a->DwmFlips)
+            a->PrimaryWait = 60;
+        else
+            blit_locked(a, a->ShowAddress, pitch, 0, 0, (LONG)width, (LONG)height);
         svk_unlock(&a->ScreenLock, irql);
         svk_fifo_sync(a);
         SVK_LOG("scanout: screen object %ux%u pitch %u from vram+0x%llx\n",

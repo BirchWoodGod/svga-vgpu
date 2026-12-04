@@ -126,7 +126,8 @@ static NTSTATUS APIENTRY SvkStartDevice(const PVOID MiniportDeviceContext,
     ULONG fb, fbStart;
 
     UNREFERENCED_PARAMETER(DxgkStartInfo);
-    SVK_LOG("StartDevice (interface size %u version %u)\n", DxgkInterface->Size, DxgkInterface->Version);
+    SVK_LOG("StartDevice at %lu ms since boot (interface size %u version %u)\n",
+            (ULONG)(KeQueryInterruptTime() / 10000), DxgkInterface->Size, DxgkInterface->Version);
     a->Dxgk = *DxgkInterface;
     st = a->Dxgk.DxgkCbGetDeviceInformation(a->Dxgk.DeviceHandle, &a->DeviceInfo);
     if (!NT_SUCCESS(st)) {
@@ -429,21 +430,28 @@ static VOID svk_vsync_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         return;
     /*
      * vmvga shows VRAM only on an explicit blit. On Windows 8+ DWM flips
-     * between buffers of its own without a present blt we could hook: at most
-     * 30 times a second, copy the newest flip whose readback has landed
-     * (SVK_UCMD_FLIP, hw.c). Windows 7 presents through our present blt
-     * (which updates the screen itself).
+     * between buffers of its own without a present blt we could hook: every
+     * tick, copy the newest flip whose readback has landed (SVK_UCMD_FLIP,
+     * hw.c). Windows 7 presents through our present blt (which updates the
+     * screen itself).
      */
-    if (a->ScreenDefined && g_svk_win8_or_later && (++a->VsyncTicks & 1) == 0)
+    if (a->ScreenDefined && g_svk_win8_or_later)
         svk_flip_show(a);
-    if (g_svk_win8_or_later && ++a->StTick % 600 == 0)
-        SVK_LOG("screen 10 s: flips %ld shown %ld, primary blts %ld, refreshes %ld, source 0x%llx (primary 0x%llx)\n",
+    if (g_svk_win8_or_later && ++a->StTick % 120 == 0) {
+        ULONGLONG now = KeQueryInterruptTime();     /* 100 ns units */
+        ULONG ms = a->StLast ? (ULONG)((now - a->StLast) / 10000) : 0;
+        a->StLast = now;
+        SVK_LOG("screen t=%lu ms (+%lu): flips %ld shown %ld, vsyncs %ld, presents %ld (blt %ld), primary blts %ld, "
+                "refreshes %ld, source 0x%llx (primary 0x%llx)\n", (ULONG)(now / 10000), ms,
                 InterlockedExchange(&a->StFlips, 0), InterlockedExchange(&a->StFlipsShown, 0),
-                InterlockedExchange(&a->StPresPrim, 0), InterlockedExchange(&a->StRefresh, 0),
-                a->ShowAddress, a->PrimaryAddress);
+                InterlockedExchange(&a->StVsync, 0), InterlockedExchange(&a->StPresents, 0),
+                InterlockedExchange(&a->StPresBlt, 0), InterlockedExchange(&a->StPresPrim, 0),
+                InterlockedExchange(&a->StRefresh, 0), a->ShowAddress, a->PrimaryAddress);
+    }
     if (!a->VsyncOn)
         return;
     svk_tl("vsync", 0, 0);
+    InterlockedIncrement(&a->StVsync);
     RtlZeroMemory(&c, sizeof(c));
     c.Adapter = a;
     c.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -838,7 +846,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, RegistryPath->Buffer, L"SvkDriverEntry",
                               REG_DWORD, &mark, sizeof(mark));
     }
-    SVK_LOG("DriverEntry (built " __DATE__ " " __TIME__ ")\n");
+    SVK_LOG("DriverEntry at %lu ms since boot (built " __DATE__ " " __TIME__ ")\n",
+            (ULONG)(KeQueryInterruptTime() / 10000));
     {
         RTL_OSVERSIONINFOW v;
         RtlZeroMemory(&v, sizeof(v));

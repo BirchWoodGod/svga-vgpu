@@ -35,6 +35,8 @@ typedef struct _SVU_RESOURCE {
     struct _SVU_BUFHEAP *Heap;   /* suballocated: lives in this heap at HeapOff (no own allocation) */
     UINT HeapOff;
     BOOL Opened;                 /* OpenResource: the allocation belongs to the creator */
+    BOOL Primary;                /* created with pPrimaryDesc: its flips are scanned out */
+    BOOL ShadowBgra;             /* hShadow is the B8G8R8A8 scan-out copy of a flip (see dxgi_present) */
     UINT Class;                  /* leak check: live-count class (svu_timing_report) */         /* ref_sid: its allocation-list slot in submission RefGen */   /* dbg-srvdump: nonzero bytes of subresource 0 in the initial data / after the copy */
 } SVU_RESOURCE;
 C_ASSERT(sizeof(SVU_RESOURCE) <= SVU_OBJECT_SIZE);
@@ -891,7 +893,11 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
     r->Info.Size = total_size(r);
     if (a->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)
         r->Info.SurfaceFlags |= SVGA3D_SURFACE_BIND_RENDER_TARGET | SVGA3D_SURFACE_HINT_RENDERTARGET;
-    if (a->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE)
+    /*
+     * Swap chain buffers can also be read by a DX_PRESENTBLT (format
+     * conversion of a flip, dxgi_present): that samples them.
+     */
+    if (a->BindFlags & (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_PRESENT))
         r->Info.SurfaceFlags |= SVGA3D_SURFACE_BIND_SHADER_RESOURCE;
     if (a->BindFlags & D3D10_DDI_BIND_VERTEX_BUFFER)
         r->Info.SurfaceFlags |= SVGA3D_SURFACE_BIND_VERTEX_BUFFER;
@@ -951,6 +957,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_CR
         return;
     }
     r->hAlloc = ai.hAllocation;
+    r->Primary = a->pPrimaryDesc != NULL;
     InterlockedIncrement(&g_live_res);
     r->Class = res_class(a->ResourceDimension, a->BindFlags, a->Usage);
     InterlockedIncrement(&g_live_class[r->Class]);
@@ -1037,6 +1044,14 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     if (r->DbgCopy) {
         HeapFree(GetProcessHeap(), 0, r->DbgCopy);
         r->DbgCopy = NULL;
+    }
+    if (r->hShadow) {
+        /* the present/flip copy (make_shadow, make_bgra_shadow) */
+        ZeroMemory(&de, sizeof(de));
+        de.NumAllocations = 1;
+        de.HandleList = &r->hShadow;
+        d->KT->pfnDeallocateCb(d->hRTDevice.handle, &de);
+        r->hShadow = 0;
     }
     if (r->hAlloc == 0 || r->Opened) {
         r->hAlloc = 0;
@@ -2671,6 +2686,56 @@ static BOOL make_shadow(SVU_DEVICE *d, SVU_RESOURCE *r)
     return TRUE;
 }
 
+/* Windows 8 or later (KUSER_SHARED_DATA NtMajorVersion/NtMinorVersion: no manifest needed) */
+static BOOL svu_win8_or_later(void)
+{
+    ULONG major = *(volatile ULONG *)(ULONG_PTR)0x7FFE026C, minor = *(volatile ULONG *)(ULONG_PTR)0x7FFE0270;
+    return major > 6 || (major == 6 && minor >= 2);
+}
+
+/* scan-out (vmvga GMRFB) layout: 32-bit B8G8R8A8/X8 */
+static BOOL scanout_format(UINT f)
+{
+    return f == SVGA3D_B8G8R8A8_UNORM || f == SVGA3D_B8G8R8X8_UNORM || f == SVGA3D_B8G8R8A8_UNORM_SRGB ||
+           f == SVGA3D_B8G8R8X8_UNORM_SRGB || f == SVGA3D_A8R8G8B8 || f == SVGA3D_X8R8G8B8;
+}
+
+/*
+ * A B8G8R8A8 copy of a flip buffer in another format (R8G8B8A8 swap chains of
+ * full-screen games, 10-bit or FP16 ones): the screen can only show BGRX.
+ * Render target so DX_PRESENTBLT can draw into it.
+ */
+static BOOL make_bgra_shadow(SVU_DEVICE *d, SVU_RESOURCE *r)
+{
+    D3DDDICB_ALLOCATE al;
+    D3DDDI_ALLOCATIONINFO ai;
+    SVK_ALLOC_INFO info = r->Info;
+    HRESULT hr;
+
+    info.SvgaFormat = SVGA3D_B8G8R8A8_UNORM;
+    info.Bpp = 32;
+    info.Rgba = 0;
+    info.Depth = info.MipLevels = info.ArraySize = info.SampleCount = 1;
+    info.Pitch = info.Width * 4;
+    info.Size = info.Pitch * info.Height;
+    info.SurfaceFlags = SVGA3D_SURFACE_BIND_RENDER_TARGET | SVGA3D_SURFACE_HINT_RENDERTARGET;
+    info.Flags = 0;
+    ZeroMemory(&ai, sizeof(ai));
+    ai.pPrivateDriverData = &info;
+    ai.PrivateDriverDataSize = sizeof(info);
+    ZeroMemory(&al, sizeof(al));
+    al.NumAllocations = 1;
+    al.pAllocationInfo = &ai;
+    hr = d->KT->pfnAllocateCb(d->hRTDevice.handle, &al);
+    svu_log("flip: B8G8R8A8 copy for a %ux%u format %u buffer -> 0x%x alloc 0x%x\n", info.Width, info.Height,
+            r->Info.SvgaFormat, hr, ai.hAllocation);
+    if (FAILED(hr))
+        return FALSE;
+    r->hShadow = ai.hAllocation;
+    r->ShadowBgra = TRUE;
+    return TRUE;
+}
+
 static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
 {
     SVU_DEVICE *d = (SVU_DEVICE *)p->hDevice;
@@ -2678,6 +2743,7 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
     SVU_RESOURCE *dst = (SVU_RESOURCE *)p->hDstResource;
     DXGIDDICB_PRESENT cb;
     HRESULT hr;
+    BOOL gpu;
     void svu_trace_present(void);
     if (g_trace_frame && src)
         svu_log("T present src a%x\n", src->hAlloc);
@@ -2693,20 +2759,42 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
          * surface. Read the GPU copy back into its own allocation (its MOB
          * lives in VRAM); the KMD copies that to the screen once it has landed.
          */
-        SVGA3dCmdReadbackGBSurface *rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
-        ref_sid(d, &rb->sid, src, TRUE);
+        SVU_RESOURCE conv, *show = src;
+        SVGA3dCmdReadbackGBSurface *rb;
+        if (!scanout_format(src->Info.SvgaFormat) && src->Primary &&
+            ((src->hShadow && src->ShadowBgra) || (!src->hShadow && make_bgra_shadow(d, src)))) {
+            /* the screen shows BGRX only: convert into the buffer's B8G8R8A8 copy and show that */
+            SVGA3dCmdDXPresentBlt *pb = cmd(d, SVGA_3D_CMD_DX_PRESENTBLT, sizeof(*pb));
+            ZeroMemory(&conv, sizeof(conv));
+            conv.hAlloc = src->hShadow;
+            ref_sid(d, &pb->srcSid, src, FALSE);
+            ref_sid(d, &pb->dstSid, &conv, TRUE);
+            pb->srcSubResource = pb->destSubResource = 0;
+            pb->boxSrc.x = pb->boxSrc.y = pb->boxSrc.z = 0;
+            pb->boxSrc.w = src->Info.Width;
+            pb->boxSrc.h = src->Info.Height;
+            pb->boxSrc.d = 1;
+            pb->boxDest = pb->boxSrc;
+            pb->mode = 0;
+            show = &conv;
+        }
+        rb = cmd(d, SVGA_3D_CMD_READBACK_GB_SURFACE, sizeof(*rb));
+        ref_sid(d, &rb->sid, show, TRUE);
         /*
          * dxgkrnl doesn't hand a WDDM 1.1 driver these flips (no Present with
          * Flags.Flip, no SetVidPnSourceAddress), so tell the KMD which
-         * allocation is the new front buffer.
+         * allocation is the new front buffer. Only for primaries: a windowed
+         * flip-model swap chain's buffers go to DWM, not to the screen.
          */
-        ref_sid(d, (UINT32 *)cmd(d, SVK_UCMD_FLIP, sizeof(UINT32)), src, FALSE);
+        if (src->Primary)
+            ref_sid(d, (UINT32 *)cmd(d, SVK_UCMD_FLIP, sizeof(UINT32)), show, FALSE);
         svu_flush_why(8, d);
         ZeroMemory(&cb, sizeof(cb));
         cb.hSrcAllocation = src->hAlloc;
         cb.pDXGIContext = p->pDXGIContext;
         cb.hContext = d->hContext;
-        hr = d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb);
+        svu_timing_report();
+        hr = SVU_TIMED(6, d->DXGI->pfnPresentCb(d->hRTDevice.handle, &cb));
         SVU_LOG_FEW(12, "flip present: src alloc 0x%x primary %u interval %u -> 0x%x\n", src->hAlloc,
                     src->Info.Type, p->FlipInterval, hr);
         if (FAILED(hr))
@@ -2714,7 +2802,19 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
                         src->Info.Height, src->Info.Type, src->Info.Flags);
         return hr;
     }
-    if (src && (src->hShadow || make_shadow(d, src))) {
+    /*
+     * Into another D3D surface, or on Windows 8+ into the staging surface
+     * dxgkrnl gives a windowed swap chain (no destination for us here): the
+     * KMD copies on the device with a PRESENTBLT from the back buffer itself
+     * (svk_dx_present_blt), no read back through a shadow copy and no CPU
+     * copy that waits for the device to go idle.
+     */
+    gpu = src && src->hAlloc && !src->Heap && src->Info.Magic == SVK_ALLOC_MAGIC &&
+          src->Info.Type == SVK_ALLOC_GENERIC && (src->Info.SurfaceFlags & SVGA3D_SURFACE_BIND_SHADER_RESOURCE) &&
+          (dst ? dst->hAlloc && !dst->Heap && dst->Info.Magic == SVK_ALLOC_MAGIC &&
+                     dst->Info.Type == SVK_ALLOC_GENERIC
+               : svu_win8_or_later());
+    if (!gpu && src && (src->hShadow || make_shadow(d, src))) {
         SVU_RESOURCE sh;
         SVGA3dCmdDXPredCopy *c;
         SVGA3dCmdReadbackGBSurface *rb;
@@ -2734,7 +2834,7 @@ static HRESULT APIENTRY dxgi_present(DXGI_DDI_ARG_PRESENT *p)
         svu_bisect_present();
     }
     ZeroMemory(&cb, sizeof(cb));
-    cb.hSrcAllocation = src ? (src->hShadow ? src->hShadow : src->hAlloc) : 0;
+    cb.hSrcAllocation = src ? (src->hShadow && !gpu ? src->hShadow : src->hAlloc) : 0;
     cb.hDstAllocation = dst ? dst->hAlloc : 0;
     cb.pDXGIContext = p->pDXGIContext;
     cb.hContext = d->hContext;
@@ -2799,8 +2899,37 @@ static HRESULT APIENTRY dxgi_blt(DXGI_DDI_ARG_BLT *p)
         return S_OK;
     w = p->DstRight - p->DstLeft;
     h = p->DstBottom - p->DstTop;
-    if (w > src->Info.Width) w = src->Info.Width;
-    if (h > src->Info.Height) h = src->Info.Height;
+    if (src->Info.SvgaFormat != dst->Info.SvgaFormat || w != src->Info.Width || h != src->Info.Height) {
+        /*
+         * Format conversion or stretch: full-screen DXGI keeps an R8G8B8A8
+         * back buffer and Blts it into a B8G8R8A8 primary (the mode's format)
+         * before each flip. A region copy can't convert (the host refuses copies
+         * between format groups), DX_PRESENTBLT draws with a sampler.
+         */
+        SVGA3dCmdDXPresentBlt *pb = cmd(d, SVGA_3D_CMD_DX_PRESENTBLT, sizeof(*pb));
+        ref_sid(d, &pb->srcSid, src, FALSE);
+        ref_sid(d, &pb->dstSid, dst, TRUE);
+        pb->srcSubResource = p->SrcSubresource;
+        pb->destSubResource = p->DstSubresource;
+        pb->boxSrc.x = pb->boxSrc.y = pb->boxSrc.z = 0;
+        pb->boxSrc.w = src->Info.Width;
+        pb->boxSrc.h = src->Info.Height;
+        pb->boxSrc.d = 1;
+        pb->boxDest.x = p->DstLeft;
+        pb->boxDest.y = p->DstTop;
+        pb->boxDest.z = 0;
+        pb->boxDest.w = w;
+        pb->boxDest.h = h;
+        pb->boxDest.d = 1;
+        pb->mode = (w != src->Info.Width || h != src->Info.Height) ? SVGADX_PRESENTBLT_LINEAR : 0;
+        {
+            static LONG n;
+            if (InterlockedIncrement(&n) <= 5)
+                svu_log("DXGI Blt (present blt) %ux%u fmt %u -> %u,%u %ux%u fmt %u\n", src->Info.Width,
+                        src->Info.Height, src->Info.SvgaFormat, p->DstLeft, p->DstTop, w, h, dst->Info.SvgaFormat);
+        }
+        return S_OK;
+    }
     c = cmd(d, SVGA_3D_CMD_DX_PRED_COPY_REGION, sizeof(*c));
     ref_sid(d, &c->dstSid, dst, TRUE);
     ref_sid(d, &c->srcSid, src, FALSE);

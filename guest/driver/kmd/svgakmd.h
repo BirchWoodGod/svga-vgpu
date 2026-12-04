@@ -119,6 +119,7 @@ typedef struct _SVK_SURF_REF {
     ULONG Width;
     ULONG Height;
     ULONG Rgba;           /* 1 = R8G8B8A8 layout (D3D back buffers), 0 = B8G8R8A8 */
+    struct _SVK_ALLOCATION *Alloc;  /* GENERIC (guest-backed surface): blt on the device (dx.c) */
 } SVK_SURF_REF;
 
 typedef struct _SVK_CMD_HDR {
@@ -236,6 +237,8 @@ typedef struct _SVK_ADAPTER {
     BOOLEAN PrimaryValid;
     BOOLEAN ScanoutIsD3D;        /* scan-out is a flipped D3D surface (DWM): refreshed at vsync */
     ULONG VsyncTicks;
+    BOOLEAN DwmFlips;            /* DWM's flips reach us (SVK_UCMD_FLIP): the GDI primary is stale */
+    ULONG PrimaryWait;           /* ticks left before a new scan-out shows the primary after all */
     /*
      * The screen object has no backing store: vmvga keeps its own copy, filled
      * by BLIT_GMRFB_TO_SCREEN from whatever VRAM the GMRFB points at (hw.c).
@@ -250,7 +253,9 @@ typedef struct _SVK_ADAPTER {
     SVK_FLIP Flips[SVK_MAX_FLIPS]; /* UMD flips (SVK_UCMD_FLIP) waiting for their DMA buffer */
     ULONG FlipFirst, FlipCount;
     volatile LONG StFlips, StFlipsShown, StPresPrim, StRefresh;   /* screen statistics */
+    volatile LONG StVsync, StPresents, StPresBlt;
     ULONG StTick;
+    ULONGLONG StLast;
 
     /* Scheduler state */
     volatile UINT LastSubmittedFence;
@@ -363,6 +368,7 @@ void svk_dx_destroy_context(SVK_ADAPTER *a, SVK_CONTEXT *c);
 NTSTATUS svk_dx_define_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
 void svk_dx_destroy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *alloc);
 void svk_execute_dx(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *s);
+BOOLEAN svk_dx_present_blt(SVK_ADAPTER *a, const struct _SVK_CMD_BLT *c, const RECT *rects, ULONG n);
 NTSTATUS APIENTRY SvkRenderDx(const HANDLE hContext, DXGKARG_RENDER *pArg);
 void svk_gb_shutdown(SVK_ADAPTER *a);
 

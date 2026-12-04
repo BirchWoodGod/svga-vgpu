@@ -3,12 +3,15 @@
  * d3dcompiler_47.dll) for ~20 s, and the centre pixel read back. */
 #include "common.h"
 
+__declspec(dllimport) const WCHAR *WINAPI GetCommandLineW(void);
+
 typedef struct { UINT W, H, RateN, RateD, Fmt, Scan, Scale, SCount, SQual, Usage, Count; HWND Wnd; BOOL Windowed; UINT Swap, Flags; } SCD;
 typedef struct { WCHAR Desc[128]; UINT Ven, Dev, Sub, Rev; SIZE_T Ded, DedSys, Shared; DWORD luid[2]; } ADESC;
 typedef struct { UINT W, H, Mips, Array, Fmt, SCount, SQual, Usage, Bind, Cpu, Misc; } T2D;
 typedef struct { void *Data; UINT Row, Depth; } MAPPED;
 typedef struct { float x, y, w, h, mn, mx; } VP;
 
+__declspec(dllimport) HRESULT WINAPI D3D11CreateDevice(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
 __declspec(dllimport) HRESULT WINAPI D3D11CreateDeviceAndSwapChain(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, const SCD *, void **,
 								  void **, UINT *, void **);
 typedef HRESULT(WINAPI *COMPILE)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **);
@@ -38,20 +41,50 @@ int main(void)
 	HRESULT hr;
 	SCD d = {0};
 
-	printf("d3d11test (%d-bit)\n", (int)sizeof(void *) * 8);
-	HWND w = make_window(L"d3d11test", 640, 480);
+	/* "d3d11test fs": full screen (DXGI flips between primaries; R8G8B8A8 like many games) */
+	const WCHAR *cl = GetCommandLineW();
+	/*
+	 * "d3d11test off": no window and no swap chain, the frames go into a
+	 * render-target texture. For session 0 (services): DXGI has no outputs
+	 * there ("If you call this API in a Session 0 process, it returns
+	 * DXGI_ERROR_NOT_CURRENTLY_AVAILABLE", IDXGIAdapter::EnumOutputs), so a
+	 * window swap chain fails unless session 0 happened to get the console's
+	 * display device at boot.
+	 */
+	int fs = 0, off = 0;
+	for (; cl && *cl; cl++) {
+		if (cl[0] == ' ' && cl[1] == 'f' && cl[2] == 's')
+			fs = 1;
+		if (cl[0] == ' ' && cl[1] == 'o' && cl[2] == 'f' && cl[3] == 'f')
+			off = 1;
+	}
+	printf("d3d11test (%d-bit)%s\n", (int)sizeof(void *) * 8, fs ? " full screen" : off ? " offscreen" : "");
+	HWND w = off ? 0 : make_window(L"d3d11test", 640, 480);
 	d.W = 640;
 	d.H = 480;
 	d.Fmt = 28; /* R8G8B8A8_UNORM */
 	d.SCount = 1;
 	d.Usage = 0x20;
-	d.Count = 1;
+	d.Count = fs ? 2 : 1;
 	d.Wnd = w;
-	d.Windowed = 1;
-	hr = D3D11CreateDeviceAndSwapChain(0, 1, 0, 0, levels, 7, 7, &d, &sc, &dev, &fl, &ctx);
-	if (hr) /* 11_1 unknown to the runtime is E_INVALIDARG on old systems */
-		hr = D3D11CreateDeviceAndSwapChain(0, 1, 0, 0, levels + 1, 6, 7, &d, &sc, &dev, &fl, &ctx);
-	printf("D3D11CreateDeviceAndSwapChain(HARDWARE): hr=0x%x feature level=%x\n", (UINT)hr, fl);
+	d.Windowed = !fs;
+	if (fs) {
+		d.W = 1024;
+		d.H = 768;
+		d.RateN = 60;
+		d.RateD = 1;
+	}
+	if (off) {
+		hr = D3D11CreateDevice(0, 1, 0, 0, levels, 7, 7, &dev, &fl, &ctx);
+		if (hr)
+			hr = D3D11CreateDevice(0, 1, 0, 0, levels + 1, 6, 7, &dev, &fl, &ctx);
+		printf("D3D11CreateDevice(HARDWARE): hr=0x%x feature level=%x\n", (UINT)hr, fl);
+	} else {
+		hr = D3D11CreateDeviceAndSwapChain(0, 1, 0, 0, levels, 7, 7, &d, &sc, &dev, &fl, &ctx);
+		if (hr) /* 11_1 unknown to the runtime is E_INVALIDARG on old systems */
+			hr = D3D11CreateDeviceAndSwapChain(0, 1, 0, 0, levels + 1, 6, 7, &d, &sc, &dev, &fl, &ctx);
+		printf("D3D11CreateDeviceAndSwapChain(HARDWARE): hr=0x%x feature level=%x\n", (UINT)hr, fl);
+	}
 	if (hr)
 		exit(2);
 	if (!VT(dev, 0, HRESULT(STDM *)(void *, const GUID *, void **))(dev, &IID_DXGIDevice, &dxgi) &&
@@ -65,7 +98,17 @@ int main(void)
 		printf("adapter: %s ven=%04x dev=%04x dedicated=%u MB shared=%u MB\n", name, a.Ven, a.Dev, (UINT)(a.Ded >> 20),
 		       (UINT)(a.Shared >> 20));
 	}
-	hr = VT(sc, 9, HRESULT(STDM *)(void *, UINT, const GUID *, void **))(sc, 0, &IID_Tex2D, &bb);
+	if (fs) {
+		BOOL on = 0;
+		HRESULT f = VT(sc, 10, HRESULT(STDM *)(void *, BOOL, void *))(sc, 1, 0);
+		VT(sc, 11, HRESULT(STDM *)(void *, BOOL *, void **))(sc, &on, 0);
+		printf("SetFullscreenState(TRUE): hr=0x%x, full screen now %u\n", (UINT)f, on);
+	}
+	if (off) {
+		T2D rt = {d.W, d.H, 1, 1, 28, 1, 0, 0 /* DEFAULT */, 0x20 /* RENDER_TARGET */, 0, 0};
+		hr = VT(dev, 5, HRESULT(STDM *)(void *, const T2D *, const void *, void **))(dev, &rt, 0, &bb);
+	} else
+		hr = VT(sc, 9, HRESULT(STDM *)(void *, UINT, const GUID *, void **))(sc, 0, &IID_Tex2D, &bb);
 	hr |= VT(dev, 9, HRESULT(STDM *)(void *, void *, void *, void **))(dev, bb, 0, &rtv);
 	printf("backbuffer + RTV: hr=0x%x\n", (UINT)hr);
 
@@ -84,11 +127,11 @@ int main(void)
 	} else
 		printf("no draw: d3dcompiler_47 %s, feature level %x\n", c ? "ok" : "missing", fl);
 
-	T2D td = {640, 480, 1, 1, 28, 1, 0, 3 /* STAGING */, 0, 0x20000 /* CPU READ */, 0};
+	T2D td = {d.W, d.H, 1, 1, 28, 1, 0, 3 /* STAGING */, 0, 0x20000 /* CPU READ */, 0};
 	VT(dev, 5, HRESULT(STDM *)(void *, const T2D *, const void *, void **))(dev, &td, 0, &st);
 
 	static const float red[4] = {1, 0, 0, 1};
-	VP vp = {0, 0, 640, 480, 0, 1};
+	VP vp = {0, 0, (float)d.W, (float)d.H, 0, 1};
 	DWORD t0 = GetTickCount(), frames = 0;
 	HRESULT phr = 0;
 	int read = 0;
@@ -110,7 +153,7 @@ int main(void)
 			VT(ctx, 47, void(STDM *)(void *, void *, void *))(ctx, st, bb);
 			hr = VT(ctx, 14, HRESULT(STDM *)(void *, void *, UINT, UINT, UINT, MAPPED *))(ctx, st, 0, 1, 0, &m);
 			if (!hr) {
-				DWORD cpx = *(DWORD *)((char *)m.Data + 300 * m.Row + 320 * 4);
+				DWORD cpx = *(DWORD *)((char *)m.Data + d.H * 5 / 8 * m.Row + d.W / 2 * 4);
 				DWORD k = *(DWORD *)((char *)m.Data + 20 * m.Row + 20 * 4);
 				/* RGBA in memory: little-endian DWORD 0xAABBGGRR */
 				printf("readback: centre=%06x (want 00ff00 as BBGGRR) corner=%06x (want 0000ff)\n", cpx & 0xffffff,
@@ -119,12 +162,27 @@ int main(void)
 			} else
 				printf("Map failed hr=0x%x\n", (UINT)hr);
 		}
-		phr = VT(sc, 8, HRESULT(STDM *)(void *, UINT, UINT))(sc, 0, 0);
+		if (off) {
+			VT(ctx, 111, void(STDM *)(void *))(ctx); /* Flush */
+			if ((frames & 63) == 63 && st) {      /* wait for the device now and then */
+				MAPPED m;
+				VT(ctx, 47, void(STDM *)(void *, void *, void *))(ctx, st, bb);
+				if (!VT(ctx, 14, HRESULT(STDM *)(void *, void *, UINT, UINT, UINT, MAPPED *))(ctx, st, 0, 1, 0, &m))
+					VT(ctx, 15, void(STDM *)(void *, void *, UINT))(ctx, st, 0);
+			}
+		} else
+			phr = VT(sc, 8, HRESULT(STDM *)(void *, UINT, UINT))(sc, 0, 0);
 		if (phr)
 			break;
 		frames++;
 	}
 	printf("frames=%u in %u ms, last Present hr=0x%x\n", frames, GetTickCount() - t0, (UINT)phr);
+	if (fs) {
+		BOOL on = 0;
+		VT(sc, 11, HRESULT(STDM *)(void *, BOOL *, void **))(sc, &on, 0);
+		printf("full screen at the end: %u\n", on);
+		VT(sc, 10, HRESULT(STDM *)(void *, BOOL, void *))(sc, 0, 0);
+	}
 	exit(0);
 }
 

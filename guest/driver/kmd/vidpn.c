@@ -381,8 +381,8 @@ NTSTATUS APIENTRY SvkSetVidPnSourceAddress(const HANDLE hAdapter,
         SVK_LOG("SetVidPnSourceAddress: 0x%llx outside VRAM\n", addr);
         return STATUS_INVALID_PARAMETER;
     }
-    SVK_LOG("SetVidPnSourceAddress: 0x%llx %ux%u pitch %u flags 0x%x alloc %p type %u\n",
-            addr, w, h, pitch, pArg->Flags.Value, alloc,
+    SVK_LOG("SetVidPnSourceAddress at %lu ms: 0x%llx %ux%u pitch %u flags 0x%x alloc %p type %u\n",
+            (ULONG)(KeQueryInterruptTime() / 10000), addr, w, h, pitch, pArg->Flags.Value, alloc,
             alloc && alloc->Info.Magic == SVK_ALLOC_MAGIC ? alloc->Info.Type : 99);
     st = svk_set_scanout(a, w, h, pitch, addr - (ULONGLONG)a->VramPhys.QuadPart);
     if (NT_SUCCESS(st)) {

@@ -171,7 +171,7 @@ NTSTATUS APIENTRY SvkDestroyAllocation(const HANDLE hAdapter, const DXGKARG_DEST
         SVK_ALLOCATION *alloc = pArg->pAllocationList[i];
         if (alloc == NULL)
             continue;
-        if (alloc->Info.Type == SVK_ALLOC_GENERIC)
+        if (alloc->Sid)          /* GENERIC, or a staging allocation's present proxy (dx.c) */
             svk_dx_destroy_surface(hAdapter, alloc);
         ExFreePoolWithTag(alloc, SVK_POOL_TAG);
     }

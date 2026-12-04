@@ -385,6 +385,142 @@ static void upload_shader(SVK_ADAPTER *a, SVK_CONTEXT *ctx, const SVK_UCMD_SHADE
     /* the shader memory and MOB go with the context (svk_dx_destroy_context) */
 }
 
+/*
+ * A standard allocation (Windows 11 presents windowed swap chains into a
+ * 32-bit staging surface that DWM then reads on the CPU) gets a B8G8R8A8
+ * render-target surface over its own VRAM the first time a present blt
+ * targets it: the blt runs on the device and a partial READBACK writes the
+ * pixels into the allocation, all queued behind the app's rendering.
+ */
+static BOOLEAN proxy_surface(SVK_ADAPTER *a, SVK_ALLOCATION *al)
+{
+    UCHAR buf[256];
+    SVK_CMDBUF c = { buf, 0, sizeof(buf) };
+    SVGA3dCmdDefineGBSurface_v2 *d;
+    if (al->Info.Type == SVK_ALLOC_GENERIC)
+        return al->Sid != 0;
+    if (al->Info.Type != SVK_ALLOC_STAGING || al->Info.Width == 0 || al->Info.Height == 0 || !a->GbReady)
+        return FALSE;
+    if (al->Sid)
+        return TRUE;
+    al->Sid = svk_id_get(a, a->SidMap, SVK_ID_MAX_SURFACES);
+    al->MobId = new_mobid(a);
+    if (al->Sid == 0 || al->MobId == 0) {
+        svk_id_put(a, a->SidMap, SVK_ID_MAX_SURFACES, al->Sid);
+        free_mobid(a, al->MobId);
+        al->Sid = al->MobId = 0;
+        return FALSE;
+    }
+    al->BoundAddress = 0;
+    al->Info.Pitch = al->Info.Width * 4;      /* GetStandardAllocationDriverData */
+    al->Info.Size = al->Info.Pitch * al->Info.Height;
+    d = put(&c, SVGA_3D_CMD_DEFINE_GB_SURFACE_V2, sizeof(*d));
+    d->sid = al->Sid;
+    d->surfaceFlags = SVGA3D_SURFACE_BIND_RENDER_TARGET | SVGA3D_SURFACE_HINT_RENDERTARGET;
+    d->format = SVGA3D_B8G8R8A8_UNORM;
+    d->numMipLevels = 1;
+    d->size.width = al->Info.Width;
+    d->size.height = al->Info.Height;
+    d->size.depth = 1;
+    run_async(a, &c, SVGA3D_INVALID_ID);
+    InterlockedIncrement(&a->LiveSurfaces);
+    SVK_LOG_FEW(10, "present: proxy surface sid %u over staging %ux%u\n", al->Sid, al->Info.Width, al->Info.Height);
+    return TRUE;
+}
+
+/*
+ * Present blt on the device (present.c): from the app's back buffer (the UMD
+ * hands it over itself on Windows 8+, no read back through a shadow copy)
+ * into a guest-backed surface or a staging allocation (proxy_surface).
+ * DX_PRESENTBLT converts formats (R8G8B8A8 -> B8G8R8A8) and stretches.
+ * FALSE: not possible here, the caller copies on the CPU.
+ */
+BOOLEAN svk_dx_present_blt(SVK_ADAPTER *a, const SVK_CMD_BLT *c, const RECT *rects, ULONG n)
+{
+    UCHAR buf[2048];
+    SVK_CMDBUF cb = { buf, 0, sizeof(buf) };
+    SVK_ALLOCATION *src = c->Src.Alloc, *dst = c->Dst.Alloc;
+    LONG sw = c->SrcRect.right - c->SrcRect.left, sh = c->SrcRect.bottom - c->SrcRect.top;
+    LONG dw = c->DstRect.right - c->DstRect.left, dh = c->DstRect.bottom - c->DstRect.top;
+    BOOLEAN scaled = sw != dw || sh != dh;
+    RECT whole = c->DstRect, box = { 0, 0, 0, 0 };
+    ULONG i;
+
+    if (src == NULL || dst == NULL || src->Sid == 0 || src->Info.Type != SVK_ALLOC_GENERIC ||
+        !(src->Info.SurfaceFlags & SVGA3D_SURFACE_BIND_SHADER_RESOURCE) || c->Src.Address == 0 ||
+        c->Dst.Address == 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !proxy_surface(a, dst)) {
+        SVK_LOG_FEW(10, "present blt on the CPU: src %p sid %u type %u flags 0x%llx, dst %p type %u sid %u\n", src,
+                    src ? src->Sid : 0, src ? src->Info.Type : 0, src ? src->Info.SurfaceFlags : 0, dst,
+                    dst ? dst->Info.Type : 0, dst ? dst->Sid : 0);
+        return FALSE;
+    }
+    bind_surface(&cb, src, c->Src.Address);
+    bind_surface(&cb, dst, c->Dst.Address);
+    if (scaled || n == 0) {      /* one blt of the whole rect (sub-rects only map 1:1) */
+        rects = &whole;
+        n = 1;
+    }
+    for (i = 0; i < n; i++) {
+        RECT d = rects[i];
+        SVGA3dCmdDXPresentBlt *pb;
+        if (d.left < 0) d.left = 0;
+        if (d.top < 0) d.top = 0;
+        if (d.right > (LONG)dst->Info.Width) d.right = (LONG)dst->Info.Width;
+        if (d.bottom > (LONG)dst->Info.Height) d.bottom = (LONG)dst->Info.Height;
+        if (d.right <= d.left || d.bottom <= d.top)
+            continue;
+        if (box.right <= box.left) {
+            box = d;
+        } else {
+            if (d.left < box.left) box.left = d.left;
+            if (d.top < box.top) box.top = d.top;
+            if (d.right > box.right) box.right = d.right;
+            if (d.bottom > box.bottom) box.bottom = d.bottom;
+        }
+        if (cb.Used > cb.Cap - 128)
+            run_async(a, &cb, SVGA3D_INVALID_ID);
+        pb = put(&cb, SVGA_3D_CMD_DX_PRESENTBLT, sizeof(*pb));
+        if (pb == NULL)
+            break;
+        pb->srcSid = src->Sid;
+        pb->dstSid = dst->Sid;
+        pb->boxDest.x = (uint32)d.left;
+        pb->boxDest.y = (uint32)d.top;
+        pb->boxDest.w = (uint32)(d.right - d.left);
+        pb->boxDest.h = (uint32)(d.bottom - d.top);
+        pb->boxDest.d = 1;
+        if (scaled) {
+            pb->boxSrc.x = (uint32)c->SrcRect.left;
+            pb->boxSrc.y = (uint32)c->SrcRect.top;
+            pb->boxSrc.w = (uint32)sw;
+            pb->boxSrc.h = (uint32)sh;
+            pb->mode = SVGADX_PRESENTBLT_LINEAR;
+        } else {
+            pb->boxSrc.x = (uint32)(d.left + c->SrcRect.left - c->DstRect.left);
+            pb->boxSrc.y = (uint32)(d.top + c->SrcRect.top - c->DstRect.top);
+            pb->boxSrc.w = pb->boxDest.w;
+            pb->boxSrc.h = pb->boxDest.h;
+        }
+        pb->boxSrc.d = 1;
+    }
+    if (dst->Info.Type != SVK_ALLOC_GENERIC && box.right > box.left) {
+        /* the staging surface is read on the CPU: its memory must hold the pixels */
+        SVGA3dCmdReadbackGBImagePartial *rb = put(&cb, SVGA_3D_CMD_READBACK_GB_IMAGE_PARTIAL, sizeof(*rb));
+        if (rb) {
+            rb->image.sid = dst->Sid;
+            rb->box.x = (uint32)box.left;
+            rb->box.y = (uint32)box.top;
+            rb->box.w = (uint32)(box.right - box.left);
+            rb->box.h = (uint32)(box.bottom - box.top);
+            rb->box.d = 1;
+        }
+    }
+    run_async(a, &cb, SVGA3D_INVALID_ID);
+    SVK_LOG_FEW(10, "present blt on the device: sid %u (fmt %u) -> sid %u (type %u), %u rect(s)%s\n", src->Sid,
+                src->Info.SvgaFormat, dst->Sid, dst->Info.Type, n, scaled ? " scaled" : "");
+    return TRUE;
+}
+
 /* SVK_UCMD_FLIP: the allocation with surface id `sid` is DWM's new front buffer */
 static void queue_flip(SVK_ADAPTER *a, const SVK_DXSTREAM_HDR *h, ULONG sid)
 {

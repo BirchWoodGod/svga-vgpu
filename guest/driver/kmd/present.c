@@ -13,6 +13,16 @@
 /* Present (GDI/CDD blts from shadow surface to primary)               */
 /* ------------------------------------------------------------------ */
 
+/* Present/Render get a context or (WDDM 1.1 implicit context) the device */
+static SVK_ADAPTER *svk_handle_adapter(HANDLE h)
+{
+    if (h && ((SVK_DEVICE *)h)->Magic == SVK_DEVICE_MAGIC)
+        return ((SVK_DEVICE *)h)->Adapter;
+    if (h && ((SVK_CONTEXT *)h)->Magic == SVK_CONTEXT_MAGIC)
+        return ((SVK_CONTEXT *)h)->Device->Adapter;
+    return NULL;
+}
+
 static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG index)
 {
     const SVK_ALLOCATION *alloc = al->hDeviceSpecificAllocation;
@@ -30,12 +40,17 @@ static void fill_surf(SVK_SURF_REF *s, const DXGK_ALLOCATIONLIST *al, ULONG inde
         s->Width = alloc->Info.Width;
         s->Height = alloc->Info.Height;
         s->Rgba = alloc->Info.Rgba;
+        if (alloc->Info.Magic == SVK_ALLOC_MAGIC)  /* svk_dx_present_blt checks the types */
+            s->Alloc = (SVK_ALLOCATION *)alloc;
     }
 }
 
 NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
 {
     svk_tl("present", 0, 0);
+    SVK_ADAPTER *ad = svk_handle_adapter(hContext);
+    if (ad)
+        InterlockedIncrement(&ad->StPresents);
     SVK_CMD_BLT *cmd = pArg->pDmaBuffer;
     ULONG nrects = pArg->SubRectCnt;
     ULONG size;
@@ -82,12 +97,23 @@ NTSTATUS APIENTRY SvkPresent(const HANDLE hContext, DXGKARG_PRESENT *pArg)
 
     RtlZeroMemory(cmd, sizeof(*cmd));
     cmd->Hdr.Op = pArg->Flags.ColorFill ? SVK_OP_COLORFILL : SVK_OP_BLT;
+    if (pArg->Flags.Blt && ad)
+        InterlockedIncrement(&ad->StPresBlt);
     cmd->Hdr.Size = size;
     if (pArg->Flags.Blt)
         fill_surf(&cmd->Src, &pArg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX],
                   DXGK_PRESENT_SOURCE_INDEX);
     fill_surf(&cmd->Dst, &pArg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX],
               DXGK_PRESENT_DESTINATION_INDEX);
+    {
+        const SVK_ALLOCATION *sa = pArg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+        const SVK_ALLOCATION *da = pArg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+        SVK_LOG_FEW(12, "Present: src type %u %ux%u fmt %u flags 0x%llx, dst type %u %ux%u fmt %u flags 0x%llx\n",
+                    sa ? sa->Info.Type : 0, sa ? sa->Info.Width : 0, sa ? sa->Info.Height : 0,
+                    sa ? sa->Info.SvgaFormat : 0, sa ? sa->Info.SurfaceFlags : 0, da ? da->Info.Type : 0,
+                    da ? da->Info.Width : 0, da ? da->Info.Height : 0, da ? da->Info.SvgaFormat : 0,
+                    da ? da->Info.SurfaceFlags : 0);
+    }
     cmd->SrcRect = pArg->SrcRect;
     cmd->DstRect = pArg->DstRect;
     cmd->Color = pArg->Color;
@@ -355,11 +381,21 @@ void svk_execute(SVK_ADAPTER *a, const UCHAR *data, ULONG bytes)
         case SVK_OP_BLT:
         case SVK_OP_COLORFILL: {
             const SVK_CMD_BLT *c = (const SVK_CMD_BLT *)h;
-            svk_cb_drain(a);         /* the CPU reads/writes what queued commands may still touch */
             const RECT *rects = (const RECT *)(c + 1);
             ULONG i;
             if (sizeof(*c) + c->NumRects * sizeof(RECT) > h->Size)
                 break;
+            /*
+             * D3D surface to D3D surface (a windowed app's back buffer into
+             * DWM's redirection surface on Windows 8+): a PRESENTBLT on the
+             * device, queued behind the app's rendering. The CPU copy below
+             * waits for the device to go idle and copies through guest
+             * memory: ~100 of those a second kept dxgkrnl's scheduler busy
+             * and DWM composed only ~8 frames a second.
+             */
+            if (h->Op == SVK_OP_BLT && svk_dx_present_blt(a, c, rects, c->NumRects))
+                break;
+            svk_cb_drain(a);         /* the CPU reads/writes what queued commands may still touch */
             if (c->NumRects == 0)
                 exec_rect(a, c, c->DstRect);
             for (i = 0; i < c->NumRects; i++)
